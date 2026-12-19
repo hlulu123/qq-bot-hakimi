@@ -312,7 +312,7 @@ class TestStage1AOutboundProtocolAndSanitizer(unittest.TestCase):
         v4_no_fr = prompt_spec.render_v4_constitution(
             ws_md, enabled_plugins=enabled, include_follow_repeat=False
         )
-        self.assertLessEqual(len(v4_no_fr), 3500)
+        self.assertLessEqual(len(v4_no_fr), 4800)
         self.assertNotIn("FOLLOW_REPEAT", v4_no_fr)
         self.assertIn("<reply>", v4_no_fr)
         self.assertIn("<silent/>", v4_no_fr)
@@ -320,7 +320,7 @@ class TestStage1AOutboundProtocolAndSanitizer(unittest.TestCase):
         v4_with_fr = prompt_spec.render_v4_constitution(
             ws_md, enabled_plugins=enabled, include_follow_repeat=True
         )
-        self.assertLessEqual(len(v4_with_fr), 3500)
+        self.assertLessEqual(len(v4_with_fr), 4800)
         self.assertIn("FOLLOW_REPEAT", v4_with_fr)
 
 

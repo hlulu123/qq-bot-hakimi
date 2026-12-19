@@ -1,16 +1,19 @@
 """Who is being called, and who is another bot (ported from the GPT v3 handoff, round 3b).
 
-Before this module any message that merely *contained* a bot alias woke the bot
-("我家小猫今天吐了" matched the soft cue 小猫, "以及其他" matched 及其).  Now:
+The decision looks at *where* the name stands, not at a list of words that may follow it.
+Anything unclear is a soft call (the model reads it and may stay silent) instead of being lost:
 
 * @ or reply to the bot is a call; @ someone else is not;
 * names of other bots are masked first, so "哈基米Pro" / "小紫助手" never call us;
-* an alias counts as a call only in calling position: the whole message, followed
-  by 你/在吗/帮我/快/punctuation…, or preceded by 问问/叫/喂/@…;
-* an alias followed by 酱/号/digits/letters names someone else ("哈基米2号");
-* a full name at the start followed by other text, or a soft cue (猫猫/小猫…) in
-  calling position, is a soft call (the model may stay silent); anything else is
-  only a mention and goes to the ambient batch;
+* the name opens the message: a full name followed by a pause/你/帮我/怎么… is a call, anything
+  else ("猫猫这个报错咋整", "猫猫们问一下…") is a soft call;
+* the name opens a later clause and is followed by a pause or 你/帮我…: same as above;
+* "问问/叫/喂 + name" opening a clause, or 全体/所有 + name: same as above;
+* the name closes the first or last clause after a short phrase ("晚安猫猫") or after a finished
+  sentence ("这个怎么弄啊猫猫"): soft call; noun phrases ("好多猫猫", "最强的哈基米") are not;
+* everything else ("我家小猫今天吐了", "以及其他", "挂个哈基米") only mentions the name;
+* 哈基米酱 / 哈基米2号 / 哈基米Pro name someone else, and a cue that is just the beginning of a
+  full name (哈基, 及其) counts only when it stands alone;
 * messages from other bots (``PEER_BOT_QQ_IDS``) are archived and labelled
   〔机器人〕 but never wake the bot.
 
@@ -27,19 +30,25 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Set, Tuple
 DEFAULT_ALIASES = ("哈基米", "hajimi")
 DEFAULT_SOFT_CUES = ("猫猫", "小猫", "小紫", "紫毛", "紫发", "那只猫", "某猫", "咪咪", "哈基", "及其", "猫娘")
 
-# what may follow an alias when someone talks *to* the bot
+_WORD = r"0-9A-Za-z\u3400-\u9fff"
+_TAIL_PARTICLE = re.compile(r"^[啊呀哇呢嘛吖哦噢喔欸诶]+$")
+# Straight after a full name these make it a sure call (must answer). Missing one is harmless:
+# the message is still a soft call.
 _ADDR_AFTER = re.compile(
-    r"^\s*(?:"
-    r"$|[，,。.！!？?~～：:、…\s]"
-    r"|[啊呀哇呢嘛吖哦噢喔欸诶]+(?:$|[，,。.！!？?~～：:、…\s])"
-    r"|你|您|在(?:吗|嘛|么|不|没|干|做|忙|哪|家|线)|帮|快|出来|来|过来|醒醒|看看|说说|讲讲|给我|请"
-    r"|觉得|怎么|咋|为什么|为啥|是不是|能不能|可不可以|会不会|要不要|有没有|知道|还记得|记得|听说"
-    r")"
+    r"^(?:你|您|在(?:吗|嘛|么|不|没|干|做|忙|哪|家|线)|帮[我忙]|快|出来|来|过来|醒醒|看看|说说|讲讲|请"
+    r"|觉得|怎么看|能不能|可不可以|要不要|还?记得)"
 )
-# what may precede an alias when someone calls the bot
-_ADDR_BEFORE = re.compile(r"(?:@|问问|问下|问一下|叫|喊|让|请|喂|嘿|嗨|hi|hello|hey|求|召唤|找)\s*$", re.I)
+# the whole clause before the name: a call word, or a summons to every bot
+_CALL_BEFORE = re.compile(r"^(?:你|快|去|来|先)?(?:问问|问下|问一下|叫|喊|让|请|喂|嘿|嗨|hi|hello|hey|求|召唤|呼叫|找)$", re.I)
+_SUMMON_BEFORE = re.compile(r"(?:全体|所有|各位|全群)的?$")
+_IN_GROUP_BEFORE = re.compile(r"^群[里内]+的?$")
+# the sentence was already finished, so a name behind it is being addressed
+_DONE_BEFORE = re.compile(r"[啊呀吗呢吧哦啦嘛么]$")
+# determiners: what follows is a noun phrase about the name, not a call
+_NOUN_BEFORE = re.compile(r"[的只个群些多几位家是有新和跟比挂养]$")
+_OPEN_QUOTE = "「『“‘\"'《【(<"
 # alias immediately followed by these names someone/something else: 哈基米酱 / 哈基米2号 / 哈基米Pro
-_OTHER_SUFFIX = re.compile(r"^[0-9A-Za-z０-９酱号二贰]")
+_OTHER_SUFFIX = re.compile(r"^(?:酱|咪|贰|[0-9]*号|二(?:号|$)|[0-9A-Za-z.]+(?![0-9A-Za-z.\u3400-\u9fff]))")
 
 
 def _norm(text: Any) -> str:
@@ -98,8 +107,29 @@ def _alias_hits(text: str, alias: str, taken: Sequence[Tuple[int, int]] = ()) ->
         yield m.start(), m.end()
 
 
-def _is_whole(before: str, after: str) -> bool:
-    return not re.sub(r"[\s，,。.！!？?~～…]+", "", before + after)
+def _place(text: str, start: int, end: int, *, stub: bool) -> str:
+    """Where the name stands: ``voc`` (addressed) / ``open`` (opens the message) / ``close`` (ends a short phrase) / ``""``."""
+    before, after = text[:start], text[end:]
+    pre = re.search(rf"[{_WORD}]*$", before).group(0)
+    post = re.match(rf"(?:[{_WORD}]|\.(?=[0-9A-Za-z]))*", after).group(0)
+    if _OTHER_SUFFIX.match(post) or before[-1:] in tuple(_OPEN_QUOTE):
+        return ""
+    body = post[1:] if post.startswith("们") else post
+    paused = not body or bool(_TAIL_PARTICLE.match(body))
+    if stub:  # 哈基 / 及其: the cut-off beginning of a full name, or half of another word
+        return "voc" if paused and not pre else ""
+    first = not re.search(rf"[{_WORD}]", before[: len(before) - len(pre)])
+    summon = bool(_SUMMON_BEFORE.search(pre))
+    if not pre or summon or _CALL_BEFORE.match(pre) or _IN_GROUP_BEFORE.match(pre):
+        if paused or _ADDR_AFTER.match(body):
+            return "voc"
+        if body.startswith("的") or _IN_GROUP_BEFORE.match(pre):
+            return ""
+        return "open" if first or summon else ""
+    if paused and (first or not re.search(rf"[{_WORD}]", after[len(post):])):
+        if _DONE_BEFORE.search(pre) or (len(pre) <= 4 and not _NOUN_BEFORE.search(pre)):
+            return "close"
+    return ""
 
 
 def name_call_level(
@@ -113,24 +143,19 @@ def name_call_level(
     t = _mask(_norm(text).strip(), mask_names)
     if not t:
         return "none", "empty"
+    names = sorted({_norm(x).strip() for x in aliases if str(x or "").strip()}, key=len, reverse=True)
     best = ("none", "no_alias")
     taken: list = []
-    for words, strong in ((aliases, True), (cues, False)):
+    for words, strong in ((names, True), (cues, False)):
         for a in sorted({_norm(x).strip() for x in words if str(x or "").strip()}, key=len, reverse=True):
-            for start, end in _alias_hits(t, a, taken if not strong else ()):
-                if strong:
-                    taken.append((start, end))
-                before, after = t[:start], t[end:]
-                if _OTHER_SUFFIX.match(after) and not _ADDR_AFTER.match(after):
-                    continue
-                at_start = not re.sub(r"[\s，,。.！!？?~～…]+", "", before)
-                if _is_whole(before, after) or _ADDR_BEFORE.search(before) or _ADDR_AFTER.match(after):
-                    if strong:
-                        return "call", "name_address"
-                    best = ("soft", "cue_address")
-                    continue
-                if at_start and strong and best[0] in ("none", "mention"):
-                    best = ("soft", "name_at_start")
+            stub = not strong and any(n != a and n.startswith(a) for n in names)
+            for start, end in _alias_hits(t, a, taken):
+                taken.append((start, end))
+                place = _place(t, start, end, stub=stub)
+                if strong and place == "voc":
+                    return "call", "name_address"
+                if place:
+                    best = ("soft", f"{'name' if strong else 'cue'}_{place}")
                 elif best[0] == "none":
                     best = ("mention", "name_mentioned" if strong else "cue_mentioned")
     return best

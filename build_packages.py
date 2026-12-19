@@ -52,6 +52,8 @@ CORE_PY_FILES = [
     "chat_history.py",
     "history_fts.py",
     "group_state.py",
+    "group_memory.py",
+    "call_detect.py",
     "sticker_library.py",
     "user_memory.py",
     "repeat_chain.py",

@@ -601,6 +601,44 @@ class MemoryV2HardeningTests(unittest.TestCase):
                 db.RAW_DISTILLED_DONE,
             )
 
+    def test_quota_outage_text_never_quarantines_messages(self) -> None:
+        now = int(time.time())
+        rec = ingest.record_message(
+            chat_key="dm:60011",
+            role="user",
+            text="我下个月要搬去海边住了",
+            sender_uid="60011",
+            is_group=False,
+            ts=now - 10,
+            db_path=self.db_path,
+        )
+        calls = []
+
+        def _runner(_blocks, **_kw):
+            calls.append(1)
+            return (
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53h55m15s.",
+                {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                "",
+            )
+
+        prev = consolidate.set_acp_oneshot_runner(_runner)
+        self.addCleanup(consolidate.set_acp_oneshot_runner, prev)
+        with mock.patch.dict(os.environ, {"MEMORY_AGY_TRANSPORT": "acp"}), \
+                mock.patch.object(consolidate, "AGY_BIN", "/usr/bin/fake-agy"):
+            for step in range(20):
+                res = consolidate.consolidate_window(
+                    "dm:60011", db_path=self.db_path, now_ts=now + step * 1000, respect_backoff=False
+                )
+                self.assertEqual(res.get("reason"), "llm_failed")
+                self.assertEqual(consolidate._get_last_agy_error()["error"], "upstream_quota")
+        self.assertEqual(len(calls), 20)  # 每次只问一遍，不做格式重试
+        with db.read_conn(self.db_path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT distilled FROM raw_messages WHERE id = ?", (rec["msg_id"],)).fetchone()[0],
+                db.RAW_DISTILLED_PENDING,
+            )
+
     def test_triple_bound_flush_repeat_folding_and_daily_budget(self) -> None:
         now = int(time.time())
         for i in range(21):

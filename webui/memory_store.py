@@ -3836,6 +3836,9 @@ _GS_REJECT_LABELS = {
     "self_identity_locked": "想改名字/主人/身份",
     "self_needs_bot_or_owner": "自我记忆只收哈基米或主人的话",
     "self_obligation": "打赌、欠债、条约不算经历",
+    "promise_needs_person": "没说清答应了谁",
+    "promise_off_limits": "想借承诺改说话方式或要权限",
+    "self_like_style": "想改说话方式",
     "span_not_verbatim": "引用不是原话",
     "unknown_target": "要改的条目不存在",
 }

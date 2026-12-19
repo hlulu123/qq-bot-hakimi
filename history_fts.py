@@ -70,6 +70,12 @@ def _get_tokenizer():
     return _tokenizer
 
 
+def word_freq(word):
+    """How common ``word`` is in jieba's dictionary (0 = not a word); ``None`` when jieba is missing."""
+    tok = _get_tokenizer()
+    return None if tok is None else int(tok.FREQ.get(normalize(word)) or 0)
+
+
 def unavailable_reason():
     """``None`` when jieba search can run, else a short machine reason."""
     if not enabled():

@@ -362,7 +362,7 @@ class ChatTurnCoordinator:
 
         # Timed non-@ batching & follow-up state (per group_id)
         self._ambient_last_ts: Dict[str, float] = {}
-        self._active_conv_state: Dict[str, Tuple[Set[str], float]] = {}
+        self._active_conv_state: Dict[str, Dict[str, float]] = {}  # gid -> {uid: last time we replied to them}
         self._ambient_daily: Dict[Tuple[str, str], int] = {}
         self._repeat_windows: Dict[str, Deque[Tuple[float, str, Tuple[Any, ...]]]] = {}
         self._repeat_last_sent: Dict[Tuple[str, Tuple[Any, ...]], float] = {}
@@ -756,15 +756,11 @@ class ChatTurnCoordinator:
         uid = str(user_id or "").strip()
         if not gid or not uid or float(window_secs) <= 0.0:
             return False
-        entry = self._active_conv_state.get(gid)
-        if not entry:
+        last_ts = (self._active_conv_state.get(gid) or {}).get(uid)
+        if last_ts is None:
             return False
-        speakers, last_ts = entry
         now_f = float(time.time() if now is None else now)
-        if (now_f - last_ts) > float(window_secs):
-            self._active_conv_state.pop(gid, None)
-            return False
-        return uid in speakers
+        return (now_f - last_ts) <= float(window_secs)
 
     def is_non_at_daily_limit_reached(
         self,
@@ -970,16 +966,24 @@ class ChatTurnCoordinator:
         if not gid:
             return
         now_f = float(time.time() if now is None else now)
-        if is_silent:
-            # Model chose <silent/> on a follow-up turn -> immediately close active follow-up window.
-            # Unrelated ambient <silent/> on a bystander's message must not clear an active follow-up.
-            if is_followup:
-                self._active_conv_state.pop(gid, None)
-            return
-        # Bot spoke! Open/extend the rolling 60s follow-up window for everyone in the replied batch.
         speakers = {str(u).strip() for u in (replied_user_ids or ()) if str(u or "").strip()}
+        if is_silent:
+            # Model chose <silent/> on a follow-up turn -> immediately close the window of the people in it
+            # (everyone's when the caller does not say who). Unrelated ambient <silent/> on a bystander's
+            # message must not clear an active follow-up.
+            if is_followup:
+                windows = self._active_conv_state.get(gid) or {}
+                for uid in speakers or set(windows):
+                    windows.pop(uid, None)
+                if not windows:
+                    self._active_conv_state.pop(gid, None)
+            return
+        # Bot spoke! Open/extend the rolling follow-up window for everyone in the replied batch. Each person
+        # has their own clock: answering B must not end the window A still has.
         if speakers:
-            self._active_conv_state[gid] = (speakers, now_f)
+            windows = {u: t for u, t in (self._active_conv_state.get(gid) or {}).items() if now_f - t < 3600.0}
+            windows.update({u: now_f for u in speakers})
+            self._active_conv_state[gid] = windows
         self._ambient_last_ts[gid] = now_f
 
     def can_accept_poke(self, chat_key: str, user_id: str, *, cooldown_secs: float = 15.0) -> bool:

@@ -1177,6 +1177,57 @@ def is_message_recalled(chat_key, message_id, db_path=None):
                 pass
 
 
+def said_to_bot(chat_key, message_ids, db_path=None):
+    """Which of these messages were said to the bot itself: they @ it, or answer one of its messages."""
+    ids = [str(m) for m in dict.fromkeys(message_ids or ()) if str(m or "").strip()][:400]
+    if not chat_key or not ids:
+        return set()
+    conn = None
+    try:
+        conn = _connect(db_path=db_path)
+        return {
+            str(r[0]) for r in conn.execute(
+                "SELECT m.message_id FROM messages m LEFT JOIN messages p "
+                "ON m.reply_to_id != '' AND p.chat_key = m.chat_key AND p.message_id = m.reply_to_id "
+                f"WHERE m.chat_key = ? AND m.message_id IN ({','.join('?' * len(ids))}) "
+                "AND m.is_bot = 0 AND (m.text LIKE '%(你自己)%' OR p.is_bot = 1)", (chat_key, *ids),
+            )
+        }
+    except Exception:
+        return set()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def mutual_replies(chat_key, uids_a, uids_b, db_path=None):
+    """``[(ts, message_id), ...]`` newest first: messages one side sent as a direct reply to the other."""
+    a, b = [str(u) for u in uids_a if u], [str(u) for u in uids_b if u]
+    if not chat_key or not a or not b:
+        return []
+    conn = None
+    try:
+        conn = _connect(db_path=db_path)
+        out = []
+        for src, dst in ((a, b), (b, a)):
+            out += [
+                (int(r[0] or 0), str(r[1])) for r in conn.execute(
+                    "SELECT m.ts, m.message_id FROM messages m JOIN messages p "
+                    "ON p.chat_key = m.chat_key AND p.message_id = m.reply_to_id "
+                    f"WHERE m.chat_key = ? AND m.user_id IN ({','.join('?' * len(src))}) AND m.reply_to_id != '' "
+                    f"AND m.is_bot = 0 AND p.is_bot = 0 AND p.user_id IN ({','.join('?' * len(dst))})",
+                    (chat_key, *src, *dst),
+                )
+            ]
+        gone = {str(r[0]) for r in conn.execute("SELECT message_id FROM hk_recalled WHERE chat_key = ?", (chat_key,))}
+        return sorted((x for x in out if x[1] not in gone), reverse=True)
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def mark_message_recalled(chat_key, message_id, ts=0, db_path=None):
     """Record a QQ recall (group_recall / friend_recall) so the message disappears from every lookup."""
     mid = str(message_id or "").strip().lstrip("#")

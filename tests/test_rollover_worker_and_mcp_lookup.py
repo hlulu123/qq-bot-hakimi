@@ -547,6 +547,34 @@ class TestMcpQqLookupImagesAndHistory(unittest.TestCase):
         self.assertTrue(res["has_taint"])
         self.assertIn("history_lookup", res["taint_reasons"])
 
+    def test_empty_or_single_hit_lookup_points_to_web_search_only_when_allowed(self) -> None:
+        now_ts = int(time.time())
+        rows = [("411", "克小狗是谁呀"), ("412", "今晚吃火锅"), ("413", "火锅记得叫我")]
+        store_msgs.upsert_messages(
+            [
+                {"chat_key": "g:9001", "message_id": mid, "ts": now_ts - 60 + i, "user_id": "200001001",
+                 "sender_name": "用户A", "is_bot": 0, "text": text}
+                for i, (mid, text) in enumerate(rows)
+            ],
+            db_path=self.rt_db,
+        )
+        kw = self._base_kwargs("g:9001", "9001", "200001001")
+        no_web_caps = kw["allowed_caps"]
+        kw["allowed_caps"] = no_web_caps | {"web_search"}
+
+        def look(kind: str, query: str, **extra) -> str:
+            return qq_lookup.execute_mcp_qq_lookup({"kind": kind, "query": query}, **{**kw, **extra})["text"]
+
+        tip = qq_lookup.WEB_SEARCH_TIP
+        self.assertIn(tip, look("history", "克小狗"))
+        self.assertIn(tip, look("history", "完全没人提过的词"))
+        self.assertIn(tip, look("memory", "完全没人提过的词"))
+        self.assertNotIn(tip, look("history", "火锅"))
+        self.assertNotIn(tip, look("history", "克小狗", allowed_caps=no_web_caps))
+        off = {**kw["enabled_plugins"], "web_search": False}
+        self.assertNotIn(tip, look("history", "克小狗", enabled_plugins=off))
+        self.assertNotIn(tip, look("memory", "完全没人提过的词", enabled_plugins=off))
+
     def test_images_enabled_returns_max_2_mcp_blocks_via_event_loop_bridge_and_taints(self) -> None:
         now_ts = int(time.time())
         urls = [

@@ -30,7 +30,7 @@ def _verdict(text: str, quote: str, candidate: str, pm: str) -> dict:
 class TestHumanCorrectionCue(unittest.TestCase):
     def test_recognises_plain_corrections(self) -> None:
         for t in (
-            "我还记错了，是欠你两千五百万",
+            "我也记错了，是欠你两千三百万",
             "是 Mika 的啊……你记错三次了",
             "不是奈奈子的，是Mika的",
             "其实是周六去",

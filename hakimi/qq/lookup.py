@@ -28,6 +28,8 @@ import user_memory as _user_memory
 
 _SUMMARY_MSG_ID_RE = re.compile(r"\[#([A-Za-z0-9:_-]{1,40})\]")
 _SAFE_MID_RE = re.compile(r"[^A-Za-z0-9:_-]")
+# Without this the model stops at an empty lookup and answers "never heard of it".
+WEB_SEARCH_TIP = "记录里没有、又不是群友或群里的事，就接着用 search_web 上网查，别直接说没听过"
 
 
 def _bind_chat_scope(
@@ -777,6 +779,12 @@ def execute_mcp_qq_lookup(
         if reason and reason not in taint_reasons:
             taint_reasons.append(reason)
 
+    web_tip = (
+        f"\n（{WEB_SEARCH_TIP}）"
+        if "web_search" in eff_allowed_caps and _plugin_flag(plugins_map, "web_search", default=True)
+        else ""
+    )
+
     # 1. Trusted skill card lookup (permission-filtered, max 600 chars)
     if kind == "skill":
         target = parsed["target"]
@@ -919,7 +927,7 @@ def execute_mcp_qq_lookup(
         merged = "\n\n".join(p for p in body_parts if p).strip() or "（未找到相关长期记忆）"
         safe_body = _truncate_clean(_san.neutralize_untrusted_delimiters(merged), 1100)
         return {
-            "text": f"<data src=wiki>\n{safe_body}\n</data>",
+            "text": f"<data src=wiki>\n{safe_body}\n</data>" + ("" if wiki_items or adm_matched else web_tip),
             "images": [],
             "has_taint": has_taint,
             "taint_reasons": taint_reasons,
@@ -1026,6 +1034,9 @@ def execute_mcp_qq_lookup(
         out_text = f"<data src=history>\n{safe_summary}\n</data>"
         if hint_line:
             out_text = f"{out_text}\n{hint_line}"
+        # A single hit is usually the question that was just asked.
+        if qspec.get("query") and matched_count <= 1:
+            out_text += web_tip
         no_refund = (not bool((res or {}).get("ok"))) or bool((res or {}).get("out_of_range"))
         return {
             "text": out_text,

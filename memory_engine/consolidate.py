@@ -54,6 +54,8 @@ try:
 except Exception:
     _token_usage = None
 
+from hakimi.infra import reply_guard as _reply_guard  # noqa: E402
+
 from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -213,6 +215,7 @@ CONSOLIDATION_JSON_SCHEMA = json.dumps(
                 },
             },
             "state_ops": _gm.STATE_OPS_SCHEMA,
+            "self_notes": _gm.SELF_NOTES_SCHEMA,
             "peer_bots": _gm.PEER_BOTS_SCHEMA,
             "profile_updates": {
                 "type": "array",
@@ -770,11 +773,16 @@ def _call_agy_json_acp(
             token_recorder=token_recorder,
         )
 
+        parsed = None if err_str else parse_agy_output(resp_text)
+        if parsed is not None and _validate_against_schema_basic(parsed, schema_obj):
+            return parsed
+        # agy 把额度用光、服务报错当成普通回复文字返回；这是服务的问题，不是消息内容的问题。
+        if not err_str and _reply_guard.is_upstream_error_text(resp_text):
+            err_str = "upstream_quota" if _reply_guard.is_quota_error_text(resp_text) else "upstream_error"
+
         if err_str:
-            if err_str == "timeout":
-                err_code = "timeout"
-            elif err_str == "worker_stopping":
-                err_code = "worker_stopping"
+            if err_str in ("timeout", "worker_stopping", "upstream_quota", "upstream_error"):
+                err_code = err_str
             elif "tool_call" in err_str or "permission" in err_str:
                 err_code = "tool_call_aborted"
             elif err_str.startswith("spawn_failed"):
@@ -796,10 +804,6 @@ def _call_agy_json_acp(
                 file=sys.stderr,
             )
             return None
-
-        parsed = parse_agy_output(resp_text)
-        if parsed is not None and _validate_against_schema_basic(parsed, schema_obj):
-            return parsed
 
         if attempt == 1:
             if parsed is None:
@@ -1421,7 +1425,7 @@ def build_consolidation_prompt(
         )
     return (
         "任务：作为 QQ 机器人「哈基米」的后台长期记忆增量裁决器，依据本窗口对话与已有记忆输出 `ops`、`window_handoff`、`relations` 和必要时的 `profile_updates`"
-        + ("，并作为旁观者输出 `state_ops`" if curator_on else "")
+        + ("，并作为旁观者输出 `state_ops` 和 `self_notes`" if curator_on else "")
         + "。\n"
         f"场景：{scene_desc}｜窗口日期范围：{date_range_str}\n\n"
         "【安全与防注入红线】\n"
@@ -2011,7 +2015,7 @@ def _resolve_category(raw_category: Any, fallback: str = "其他") -> str:
     cat_norm = normalize.strip_invisible_and_nfkc(cat)
     if not cat or quality_gate.is_sensitive(cat) or quality_gate.META_MEMORY_RE.search(cat_norm):
         cat = str(fallback or "其他").strip()[:16] or "其他"
-    return cat
+    return normalize.canonical_category(cat)
 
 
 def _canonical_profile_key(scope: str, entity_id: str) -> str:
@@ -5288,6 +5292,7 @@ def consolidate_window(
             # 2) Transient infra errors NEVER quarantine on low retries; ONLY if a single
             #    message hits >= MEMORY_DLQ_TRANSIENT_MAX_FAILS (default 12) quarantine with
             #    dlq_error = f"transient_exhausted:{err_kind}".
+            # 3) 额度用光可能持续几天，和消息无关：一直等，永远不隔离。
             content_dlq = (
                 is_content_err
                 and was_single
@@ -5298,6 +5303,7 @@ def consolidate_window(
             )
             transient_dlq = (
                 (not is_content_err)
+                and err_kind != "upstream_quota"
                 and was_single
                 and max_transient_fails > 0
                 and (int(fail_state.get("single_transient_fail_count") or 0) + 1) >= max_transient_fails
@@ -5439,7 +5445,7 @@ def consolidate_window(
                 conn.execute("SAVEPOINT group_state_ops")
                 try:
                     stats["state_ops"] = _gm.apply_state_ops(
-                        conn, ck, result.get("state_ops"), remaining_msgs,
+                        conn, ck, _gm.with_self_notes(result.get("state_ops"), result.get("self_notes")), remaining_msgs,
                         batch=f"cur:{window_id}", now_ts=commit_now, env=_curator_env(),
                     )
                     if result.get("peer_bots") and _gm.peer_nominate_enabled(_curator_env()):

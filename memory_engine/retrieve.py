@@ -62,6 +62,7 @@ TEMPORAL_ONLY_C_SCORE = 0.38
 # Floor for the asker's own memory on the topic of "我之前…后来怎么样了". One shared two-character word
 # ("额度" in "Pro额度剩69%") is no evidence in general, but it is when both topic and person match.
 OWN_TOPIC_C_SCORE = 0.36
+JOINT_C_SCORE = 0.62  # a memory that holds both people a question is about
 EMBED_HOTPATH_TIMEOUT = 0.8
 LAST_RECALLED_UPDATE_INTERVAL_SECS = 86400
 MAX_TRACE_OMITTED_ITEMS = 10
@@ -945,6 +946,28 @@ def _safe_nickname_from_json(
     return clean_nick
 
 
+_NICK_CORE_SPLIT_RE = re.compile(r"[(（\[【]")
+# A short form with one of these in it is ordinary speech ("不吃香菜" -> 不吃, "从南边来的…" -> 从南).
+_SHORT_FORM_FUNC_CHARS = frozenset("的了在是不我你他她它们有被把来去就到和跟与也都很还没什么怎这那哪一之")
+_SHORT_FORM_MAX_FREQ = 100
+
+
+def _short_forms(full_nick: str) -> list[str]:
+    """What people call "霜铃轻轻响" for short: 霜铃 / 霜铃轻. Never an ordinary word (来自, 感谢, 一般)."""
+    import history_fts
+    m = re.match(r"[\u4e00-\u9fff]{4,}", _NICK_CORE_SPLIT_RE.split(full_nick, maxsplit=1)[0].strip())
+    out: list[str] = []
+    for k in (2, 3) if m else ():
+        s = m.group(0)[:k]
+        freqs = (history_fts.word_freq(s), history_fts.word_freq(s[:2]))
+        if (
+            len(set(s)) >= 2 and s[-1] not in "大小" and not (set(s) & _SHORT_FORM_FUNC_CHARS)
+            and all(f is not None and f < _SHORT_FORM_MAX_FREQ for f in freqs)
+        ):
+            out.append(s)
+    return out
+
+
 def _members_named_in(
     conn: sqlite3.Connection,
     group_id: str,
@@ -955,6 +978,7 @@ def _members_named_in(
 ) -> list[tuple[str, list[str]]]:
     """Members of this group whose nickname occurs in ``text``: ``[(name as typed, [uid, ...]), ...]``.
 
+    A short form counts only when exactly one member here can be meant and their full name is not there.
     Only nicknames that may be shown count, so a name someone asked to keep private never resolves.
     """
     low = normalize.strip_invisible_and_nfkc(str(text or "")).lower()
@@ -969,13 +993,20 @@ def _members_named_in(
         (group_id,),
     )
     hits: dict[str, list[tuple[int, str]]] = {}
+    short_hits: dict[str, dict[str, tuple[int, str, int]]] = {}
+    all_nicks: dict[str, str] = {}
     for r in rows:
         uid = db.sanitize_uid(r["entity_id"])
         if not uid or uid == bot_uid:
             continue
+        all_nicks[uid] = normalize.strip_invisible_and_nfkc(str(r["nicknames_json"] or "")).lower()
         for nick in db.json_loads_safe(r["nicknames_json"], []):
             full = normalize.strip_invisible_and_nfkc(str(nick or "")).strip().lower()
-            for alias in dict.fromkeys((full, re.split(r"[(（\[【]", full, maxsplit=1)[0].strip())):
+            if re.match(r"[\u4e00-\u9fff]{4}", full) and full[:2] in low:
+                for s in _short_forms(full):
+                    if s in low:
+                        short_hits.setdefault(s, {})[uid] = (int(r["msg_count"] or 0), nick, int(r["profile_updated_at"] or 0))
+            for alias in dict.fromkeys((full, _NICK_CORE_SPLIT_RE.split(full, maxsplit=1)[0].strip())):
                 if (
                     len(alias) < 2
                     or alias in bot_names
@@ -991,13 +1022,110 @@ def _members_named_in(
                     scope="user_public", owner_uid=uid, prof_updated_at=int(r["profile_updated_at"] or 0),
                 ):
                     hits.setdefault(alias, []).append((int(r["msg_count"] or 0), uid))
+    by_full = {u for v in hits.values() for _, u in v}
+    for s, who in short_hits.items():
+        if len(who) != 1 or s in hits or s in bot_names:
+            continue
+        uid, (n_msgs, nick, upd) = next(iter(who.items()))
+        if uid in by_full or any(s in names for u, names in all_nicks.items() if u != uid):
+            continue
+        if _safe_nickname_from_json(
+            json.dumps([nick], ensure_ascii=False), active_never_specs, active_tombstones,
+            scope="user_public", owner_uid=uid, prof_updated_at=upd,
+        ):
+            hits[s] = [(n_msgs, uid)]
     out: list[tuple[str, list[str]]] = []
     rest = low
-    for alias in sorted(hits, key=lambda a: (-len(a), a)):
-        if alias in rest:  # not just part of a longer name already taken
+    for alias in sorted(set(hits) | {n for n in bot_names if n}, key=lambda a: (-len(a), a)):
+        if alias in rest:  # not just part of a longer name already taken (nor of the bot's: 基米 in 哈基米)
             rest = rest.replace(alias, "\x00")
+            if alias not in hits:
+                continue
             out.append((alias, [u for _, u in sorted(hits[alias], key=lambda x: (-x[0], x[1]))]))
     return out
+
+
+def members_named(db_path: str | None, group_id: str, text: str) -> list[str]:
+    """QQ numbers of the members ``text`` names, best match first (hidden and forgotten names never resolve)."""
+    with db.read_conn(db_path) as conn:
+        named = _members_named_in(
+            conn, group_id, text,
+            active_never_specs=ledger.load_active_never_match_specs(conn),
+            active_tombstones=_load_active_tombstones_for_recall(
+                conn, ["user_public", f"group:{group_id}"], include_owner_all_scopes=True
+            ),
+        )
+    return list(dict.fromkeys(uids[0] for _, uids in named if uids))
+
+
+# "群里以前发生过什么大事" / "咱们群有什么老梗": the group's own events and running jokes.
+_GROUP_LORE_RE = re.compile(
+    r"(?:群里|本群|这个?群|[咱我]们?群|大家).{0,12}(?:老梗|梗|名场面|大事|黑历史|趣事|往事|历史|发生过|经典|传统|约定)"
+)
+
+# "A和B一起干过什么" / "我和A什么关系": about the two of them together, not about each.
+_JOINT_RE = re.compile(r"一起|一块|关系|之间|互相|彼此|俩|两个|两人|认识|熟|吵|打架|过节|合作|组队|合伙|[cC][pP]|故事|交集|聊过|聊了|聊什么|说过")
+
+
+def _joint_sides(
+    query: str, sender_uid: str, named: Sequence[tuple[str, Sequence[str]]]
+) -> tuple[tuple[str, frozenset[str]], tuple[str, frozenset[str]]] | None:
+    """The two people a question is about together: ``((name, uids), (name, uids))``, else None."""
+    q = _strip_chat_markup(query)
+    if not _JOINT_RE.search(q):
+        return None
+    others = [(a, frozenset(uids)) for a, uids in named if sender_uid not in uids]
+    if len(others) == 2 and not (others[0][1] & others[1][1]):
+        return others[0], others[1]
+    if len(others) == 1 and sender_uid:
+        masked = _mask_aliases(q, [others[0][0]])
+        if re.search(r"[我咱俺]\s*[和跟与同]\s*\x01|\x01[^\s，。,？?]{0,4}[和跟与同]\s*[我咱俺]|[我咱俺]们?俩", masked):
+            return ("我", frozenset({sender_uid})), others[0]
+    return None
+
+
+def _nick_terms(conn: sqlite3.Connection, uids: Iterable[str], extra: str = "") -> set[str]:
+    """Every way these people are written in a memory: nicknames, the part before brackets, the typed name."""
+    out = {extra.lower()} if len(extra) >= 2 else set()
+    for uid in uids:
+        for r in conn.execute("SELECT nicknames_json FROM profiles WHERE scope = 'user_public' AND entity_id = ?", (uid,)):
+            for nick in db.json_loads_safe(r[0], []):
+                full = normalize.strip_invisible_and_nfkc(str(nick or "")).strip().lower()
+                out.update(x for x in (full, _NICK_CORE_SPLIT_RE.split(full, maxsplit=1)[0].strip()) if len(x) >= 2)
+    return {x for x in out if x not in tokenizer.STOPWORDS}
+
+
+def _names_topic(topic: str, mem_text: Any) -> bool:
+    """"建什么模型" vs "用GPT建模": most of what was asked about occurs in the memory, word order aside."""
+    asked = {ch for ch in topic if _has_cjk(ch)} - _SHORT_FORM_FUNC_CHARS - _TOPIC_FILLER_CHARS
+    hit = sum(ch in str(mem_text or "") for ch in asked)
+    return hit >= 2 and hit * 2 > len(asked)
+
+
+_TOPIC_FILLER_CHARS = frozenset("过吗呢吧啊呀么谁几多少会能要想说做干用个些点样近最现")
+
+
+def _is_joint_memory(mem: dict, a: frozenset[str], b: frozenset[str], a_terms: set[str], b_terms: set[str]) -> bool:
+    owner = db.sanitize_uid(mem.get("owner_uid"))
+    blob = f"{mem.get('text') or ''} {mem.get('keywords_json') or ''}".lower()
+    has_a = owner in a or any(t in blob for t in a_terms)
+    has_b = owner in b or any(t in blob for t in b_terms)
+    return has_a and has_b
+
+
+def _joint_log_line(chat_key: str, a: tuple[str, frozenset[str]], b: tuple[str, frozenset[str]]) -> str:
+    """No memory holds both of them: say so, and point at the messages where they answered each other."""
+    import chat_history
+    found = chat_history.mutual_replies(chat_key, a[1], b[1])
+    names = f"{_sanitize_prompt_singleline(a[0])[:24]}和{_sanitize_prompt_singleline(b[0])[:24]}".replace("我和", "发言人和")
+    if not found:
+        return f"- [{names}] 没记过他们一起的事，聊天记录里也没看到两人互相回复"
+    ids = " ".join(f"#{mid}" for _, mid in found[:3] if mid.isdigit())
+    days = sorted({db.ts_to_date(found[-1][0])[5:], db.ts_to_date(found[0][0])[5:]})
+    return (
+        f"- [{names}] 没记过他们一起的事；聊天记录里两人互相回复过{len(found)}次（{'～'.join(days)}），"
+        f"最近几条 {ids}，要说具体的先用 qq_lookup 打开看"
+    )
 
 
 def _first_seen_day(conn: sqlite3.Connection, uid: str, group_id: str, *, is_asker: bool) -> str:
@@ -2821,8 +2949,7 @@ def _query_relevant_relations(
                 q_match_score += 2
             if q_ascii & n_ascii:
                 q_match_score += 1
-            if q_cjk_bigrams & n_bigrams:
-                q_match_score += 1
+            q_match_score += min(2, len(q_cjk_bigrams & n_bigrams))
 
         for label in (src_name, dst_name):
             lbl_low = str(label or "").strip().lower()
@@ -2833,7 +2960,8 @@ def _query_relevant_relations(
                 elif lbl_low in q_ascii or _ascii_phrase_in_text(lbl_low, query_low):
                     q_match_score += 2
 
-        if not participant_match and q_match_score <= 0:
+        # Who is related to the people talking is already in the group-state block; here only what was asked.
+        if q_match_score < 2:
             continue
 
         rel_dict = {
@@ -3805,6 +3933,69 @@ def _bot_name_list() -> list[str]:
     return sorted(names, key=len, reverse=True)
 
 
+def _load_source_marks(conn: sqlite3.Connection, mem_ids: Iterable[str], chat_key: str) -> dict[str, str]:
+    """``{memory id: "〔#message id·where it comes from〕"}``: open the words a memory came from, and know
+    whether the bot was part of it, or only heard it from someone else. The person's own words carry no note.
+
+    Only message ids of the chat being answered are shown. An old row whose original words could not
+    be found says so, instead of looking as solid as the rest. All of it is worked out from the stored
+    messages when reading, so old memories get it too.
+    """
+    ids = [str(i) for i in mem_ids if str(i or "")]
+    if not ids:
+        return {}
+    prefix = f"{chat_key}:" if str(chat_key or "").strip() not in ("", "g:", "dm:") else ""
+    out: dict[str, str] = {}
+    try:
+        rows = conn.execute(
+            f"SELECT id, source_event_ids_json, evidence_origin, owner_uid, text FROM memories WHERE id IN ({','.join('?' * len(ids))})",
+            ids,
+        ).fetchall()
+        said = _source_messages(conn, [str(e) for r in rows for e in db.json_loads_safe(r[1], []) or []], prefix)
+    except sqlite3.Error:
+        return {}
+    for mid, ev_json, origin, owner, text in rows:
+        events = [str(e) for e in db.json_loads_safe(ev_json, []) or []]
+        here = next((e[len(prefix):] for e in events if prefix and e.startswith(prefix) and e[len(prefix):].isdigit()), "")
+        if here:
+            out[str(mid)] = f"〔#{here}{_source_note([said[e] for e in events if e in said], owner, origin, text)}〕"
+        elif not events and str(origin or "legacy_v3") == "legacy_v3":
+            out[str(mid)] = "〔旧记录，没找到原话〕"
+    return out
+
+
+def _source_messages(conn: sqlite3.Connection, events: Sequence[str], prefix: str) -> dict[str, dict[str, Any]]:
+    """The stored messages behind ``events`` (this chat only), each with whether it was said to the bot."""
+    wanted = [e for e in dict.fromkeys(events) if prefix and e.startswith(prefix)]
+    out: dict[str, dict[str, Any]] = {}
+    for chunk in _iter_chunks(wanted):
+        for ev, uid, name, text in conn.execute(
+            "SELECT event_uid, sender_uid, sender_name, text FROM raw_messages "
+            f"WHERE event_uid IN ({_sql_in_placeholders(chunk)}) AND role != 'assistant'", tuple(chunk),
+        ):
+            low = str(text or "").lower()
+            out[str(ev)] = {
+                "uid": db.sanitize_uid(uid), "name": str(name or ""),
+                "to_bot": any(n.lower() in low for n in _bot_name_list()),
+            }
+    rest = [e[len(prefix):] for e, v in out.items() if not v["to_bot"]]
+    if rest:
+        import chat_history
+        for mid in chat_history.said_to_bot(prefix[:-1], rest):
+            out[prefix + mid]["to_bot"] = True
+    return out
+
+
+def _source_note(msgs: Sequence[dict[str, Any]], owner_uid: Any, origin: Any, text: Any = "") -> str:
+    owner = db.sanitize_uid(owner_uid)
+    if msgs and owner and all(m["uid"] and m["uid"] != owner for m in msgs):
+        name = _sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(msgs[0]["name"]), max_len=12) or "别人"
+        return "" if name in str(text or "") else f"·听{name}说的"
+    if any(m["to_bot"] for m in msgs) or str(origin or "") == "bot_open_qa":
+        return "·跟你说的"
+    return ""
+
+
 def _strip_bot_names(text: str) -> str:
     """The bot's own names match every memory that mentions the bot: they are not search terms."""
     out = str(text or "")
@@ -4088,6 +4279,11 @@ def build_recall_blocks(
     l0_lines: list[str] = []
     l0_injected: list[tuple[str, int, tuple[str, str, str]]] = []
     l2_lines: list[str] = []
+    named_members: list[tuple[str, list[str]]] = []
+    named_uids: list[str] = []
+    joint: tuple[tuple[str, frozenset[str]], tuple[str, frozenset[str]]] | None = None
+    joint_ids: set[str] = set()
+    joint_line = ""
     l2_injected_meta: list[tuple[str, int]] = []
     ids_needing_recall_ts: list[str] = []
     briefing_block = ""
@@ -4130,7 +4326,8 @@ def build_recall_blocks(
             )
             admin_cross_group = bool(admin_intent.get("is_cross_group"))
 
-        skip_as_trivial = query_is_trivial and (not admin_cross_group)
+        group_lore = bool(is_group and gid and _GROUP_LORE_RE.search(_strip_chat_markup(query_str)))
+        skip_as_trivial = query_is_trivial and (not admin_cross_group) and (not group_lore)
 
         # Advance turn counter ONLY on non-trivial turns (prevents trivial-turn counter drift)
         if use_session_dedup:
@@ -4259,6 +4456,15 @@ def build_recall_blocks(
                 effective_allowed_scopes = list(base_allowed_scopes)
                 allow_dm_scope = ""
                 group_member_uids = set(members_by_group.get(gid, set()))
+                named_members = _members_named_in(
+                    conn, gid, query_str,
+                    active_never_specs=active_never_specs, active_tombstones=active_tombstones,
+                )
+                skip_named = {sender_uid, *batch_sender_uid_set}
+                named_uids = list(dict.fromkeys(
+                    u for _, uids in named_members[:4] for u in uids[:2] if u not in skip_named
+                ))
+                joint = _joint_sides(query_str, sender_uid, named_members) if len(batch_sender_uid_set) <= 1 else None
                 if sender_uid:
                     group_member_uids.add(sender_uid)
                 group_member_uids.update(peer_uid_set)
@@ -4506,6 +4712,10 @@ def build_recall_blocks(
                                 f"AND owner_uid IN ({_sql_in_placeholders(part_chunk)})",
                                 (*sc_chunk, *part_chunk),
                             )
+                if named_uids and "user_public" in effective_allowed_scope_set:
+                    _fetch_stratified_pool1_rows(
+                        f"scope = 'user_public' AND owner_uid IN ({_sql_in_placeholders(named_uids)})", tuple(named_uids)
+                    )
                 if group_scope:
                     _fetch_stratified_pool1_rows("scope = ?", (group_scope,))
                 elif admin_cross_group and allowed_group_ids:
@@ -4531,6 +4741,44 @@ def build_recall_blocks(
                     mid = str(row["id"] or "")
                     if mid and mid not in candidates:
                         candidates[mid] = _row_to_memory_dict(row)
+
+            lore_ids: set[str] = set()
+            if group_lore and "梗" in query_str:
+                # most of the group's jokes are stored under whoever made them
+                for row in conn.execute(
+                    _pool_select + "WHERE status = 'active' AND kind = 'joke' AND scope IN ('user_public', ?) "
+                    "AND COALESCE(disclosure_policy, 'normal') = 'normal' AND source_event_ids_json LIKE ? "
+                    "ORDER BY proof_count DESC, importance DESC, last_mentioned_ts DESC LIMIT 8",
+                    (f"group:{gid}", f'%"g:{gid}:%'),
+                ):
+                    if _is_memory_row_eligible(
+                        str(row["scope"] or ""), str(row["owner_uid"] or ""), str(row["group_id"] or "")
+                    ):
+                        lore_ids.add(str(row["id"]))
+                        candidates.setdefault(str(row["id"]), _row_to_memory_dict(row))
+                max_jokes = max(max_jokes, 4)
+
+            if joint:
+                # every live memory that could hold both people, not just the recent ones
+                a_terms, b_terms = (_nick_terms(conn, side[1], side[0] if side[0] != "我" else "") for side in joint)
+                a_terms, b_terms = a_terms - b_terms, b_terms - a_terms
+                pair_uids = sorted(joint[0][1] | joint[1][1])
+                for row in conn.execute(
+                    _pool_select + "WHERE status = 'active' AND COALESCE(disclosure_policy, 'normal') = 'normal' "
+                    f"AND ((scope = 'user_public' AND owner_uid IN ({_sql_in_placeholders(pair_uids)})) OR scope = ?)",
+                    (*pair_uids, group_scope or ""),
+                ):
+                    mem_d = _row_to_memory_dict(row)
+                    if (
+                        str(row["scope"] or "") in effective_allowed_scope_set
+                        and _is_memory_row_eligible(
+                            str(row["scope"] or ""), str(row["owner_uid"] or ""), str(row["group_id"] or "")
+                        )
+                        and not quality_gate.is_polluted_memory_field(str(row["text"] or ""))
+                        and _is_joint_memory(mem_d, joint[0][1], joint[1][1], a_terms, b_terms)
+                    ):
+                        joint_ids.add(str(row["id"]))
+                        candidates.setdefault(str(row["id"]), mem_d)
 
             # Channel B: SQLite FTS5 BM25 search (delegates query builder to tokenizer.build_fts_query)
             fts_q = tokenizer.build_fts_query(search_query_str)
@@ -4828,6 +5076,13 @@ def build_recall_blocks(
             # pollution + active-'never'/tombstone filters ONLY on candidates with actual signal
             # across at least one channel (A/B/C/D or raw_s_lit > 0); zero-signal rows can never
             # pass eff_evidence_gate or enter below_gate.
+            def _is_lore(mem: dict) -> bool:
+                """The group's own events, plus its jokes when jokes are what was asked for."""
+                return str(mem.get("id") or "") in lore_ids or (
+                    group_lore and "梗" not in query_str and mem.get("status") == "active"
+                    and str(mem.get("scope") or "") == f"group:{gid}" and str(mem.get("kind") or "") == "group_event"
+                )
+
             lit_details: dict[str, dict] = {}
             lit_ranked_items: list[tuple[float, int, int, str]] = []
             blocked_mids: list[str] = []
@@ -4857,6 +5112,9 @@ def build_recall_blocks(
                     or (mid in rank_b)
                     or (mid in rank_c)
                     or (mid in rank_d)
+                    or (mid in joint_ids)
+                    or db.sanitize_uid(mem.get("owner_uid")) in named_uids
+                    or _is_lore(mem)
                 )
                 if not has_signal:
                     blocked_mids.append(mid)
@@ -4928,17 +5186,10 @@ def build_recall_blocks(
             surviving: list[dict] = []
             below_gate: list[dict] = []
 
-            q_aliases: list[str] = []
+            q_aliases: list[str] = [al for al, _ in named_members]
             topic = ""
             has_topic = False
-            if order_intent or own_question:
-                if is_group:
-                    q_aliases = [
-                        al for al, _ in _members_named_in(
-                            conn, gid, query_str,
-                            active_never_specs=active_never_specs, active_tombstones=active_tombstones,
-                        )
-                    ]
+            if order_intent or own_question or named_uids:
                 topic = _question_topic(query_str, q_aliases)
                 t_ascii, _, t_bigrams, t_proper, _ = _extract_terms_cached(topic)
                 has_topic = bool(t_ascii or t_bigrams or t_proper)
@@ -4992,7 +5243,19 @@ def build_recall_blocks(
                     )
                     else 0.0
                 )
-                c_score = max(c_lit, c_sem, c_time, c_own)
+                # "霜铃最近在建什么模型": the named person's own memory on that topic
+                c_named = (
+                    OWN_TOPIC_C_SCORE
+                    if (
+                        has_topic and mem["status"] == "active"
+                        and db.sanitize_uid(mem.get("owner_uid")) in named_uids
+                        and (_topic_coverage(topic, ld["matched_terms"]) >= 2 or _names_topic(topic, mem["text"]))
+                    )
+                    else 0.0
+                )
+                c_joint = JOINT_C_SCORE if mid in joint_ids else 0.0
+                c_lore = JOINT_C_SCORE if _is_lore(mem) else 0.0
+                c_score = max(c_lit, c_sem, c_time, c_own, c_named, c_joint, c_lore)
 
                 # Freshness A (completely decoupled from C; ignores passive last_recalled_ts!)
                 ref_ts = max(
@@ -5158,6 +5421,22 @@ def build_recall_blocks(
                     surviving.sort(  # stable: priority order is kept inside each class
                         key=lambda it: (it["mem"]["id"] not in own_ids, it["mem"]["id"] not in linked)
                     )
+            if joint:
+                # each one's own unrelated facts do not answer a question about the two of them
+                for it in surviving:
+                    if it["mem"]["id"] not in joint_ids:
+                        omitted.append(_omitted_entry(it["mem"], it["C"], it["A"], it["P"], "not_about_both"))
+                surviving = [it for it in surviving if it["mem"]["id"] in joint_ids]
+                if not surviving:
+                    joint_line = _joint_log_line(f"g:{gid}", *joint)
+                gate_info["joint"] = len(joint_ids)
+            elif named_uids and has_topic and not (order_intent or own_question):
+                surviving.sort(  # stable: what is known about the person asked for comes before others on that topic
+                    key=lambda it: not (
+                        db.sanitize_uid(it["mem"].get("owner_uid")) in named_uids
+                        and (_topic_coverage(topic, it["matched_terms"]) >= 2 or _names_topic(topic, it["mem"]["text"]))
+                    )
+                )
             if order_intent:
                 gate_info["order_intent"] = order_intent
                 gate_info["ordinal_pick"] = ordinal_pick_id
@@ -5299,6 +5578,12 @@ def build_recall_blocks(
                 active_never_specs=active_never_specs,
                 active_tombstones=active_tombstones,
             )
+            if joint:
+                relations = [
+                    r for r in relations
+                    if (r["src_id"] in joint[0][1] and r["dst_id"] in joint[1][1])
+                    or (r["src_id"] in joint[1][1] and r["dst_id"] in joint[0][1])
+                ]
 
             # Resolve owner display names for chosen memories (strictly within effective_allowed_scopes)
             chosen_owner_uids = {
@@ -5320,6 +5605,11 @@ def build_recall_blocks(
             # --------------------------------------------------------------
             used_chars = 0
             l2_line_of: dict[str, str] = {}
+            source_marks = _load_source_marks(
+                conn,
+                [item["mem"]["id"] for item in chosen],
+                db.make_chat_key(is_group=is_group, group_id=gid, user_id=sender_uid),
+            )
             for item in chosen:
                 mem = item["mem"]
                 dp = str(mem.get("disclosure_policy") or "normal").strip().lower()
@@ -5364,6 +5654,7 @@ def build_recall_blocks(
                 mem_text_render = _sanitize_prompt_singleline(_strip_spoofed_role_tags(mem["text"]))
                 if not mem_text_render:
                     continue
+                mem_text_render += source_marks.get(str(mem["id"]), "")
 
                 anchor = format_time_anchor(mem["kind"], mem["occurred_at"], now_dt=now_dt)
                 if mem["status"] == "ended":
@@ -5804,20 +6095,15 @@ def build_recall_blocks(
         except Exception:
             pass
 
+    if joint_line:
+        l2_lines.insert(0, joint_line)
+
     # "我们第一次见面/认识是什么时候": no memory says that; the profile knows when the bot first saw them.
     if order_intent == "first":
         try:
             with db.read_conn(db_path) as fconn:
-                named = (
-                    _members_named_in(
-                        fconn, gid, query_str,
-                        active_never_specs=active_never_specs, active_tombstones=active_tombstones,
-                    )
-                    if is_group
-                    else []
-                )
                 meet_lines: list[str] = []
-                for m_uid, alias in _first_meet_subjects(query_str, sender_uid, named):
+                for m_uid, alias in _first_meet_subjects(query_str, sender_uid, named_members):
                     first_day = _first_seen_day(fconn, m_uid, gid, is_asker=(m_uid == sender_uid))
                     if first_day:
                         who = _sanitize_prompt_singleline(alias or str(sender_name or "").strip())[:24] or m_uid
@@ -6650,6 +6936,7 @@ def query_wiki_page(
 
     eff_admin_cross = bool((not is_group) and allow_admin_cross_group)
     matched_rows: list[dict[str, Any]] = []
+    page_marks: dict[str, str] = {}
     try:
         with db.read_conn(resolved_db) as conn:
             eff_allowed_scopes = list(allowed_scopes)
@@ -6838,6 +7125,13 @@ def query_wiki_page(
                 scored.append((score, row_dict))
             scored.sort(key=lambda x: (-x[0], -int(x[1].get("updated_at") or 0)))
             matched_rows = [item for _s, item in scored[:lim]]
+            page_marks = _load_source_marks(
+                conn,
+                [r.get("id") for r in matched_rows],
+                db.make_chat_key(
+                    is_group=is_group, group_id=db.sanitize_uid(group_id), user_id=db.sanitize_uid(user_id)
+                ),
+            )
     except Exception:
         matched_rows = []
 
@@ -6852,6 +7146,7 @@ def query_wiki_page(
         clean_txt = _sanitize_prompt_singleline(_strip_spoofed_role_tags(row.get("text") or ""))
         if not clean_txt:
             continue
+        clean_txt += page_marks.get(str(row.get("id") or ""), "")
         policy_tag = _policy_prefix_tag(row.get("disclosure_policy"))
         row_ouid = db.sanitize_uid(row.get("owner_uid") or "")
         raw_oname = str(row.get("owner_name") or "").strip()

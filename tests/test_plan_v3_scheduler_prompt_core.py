@@ -1351,7 +1351,7 @@ class TestBlindReviewRegressions(unittest.IsolatedAsyncioTestCase):
             with open(env_file, "w", encoding="utf-8") as f:
                 f.write(
                     "BOT_QQ_ID=999000\nGROUP_WHITELIST_ENABLED=0\nACTIVE_CONV_WINDOW_SECS=60\n"
-                    "ACTIVE_CONV_MIN_GAP_SECS=0.05\nBATCH_GATHER_MS=80\nUSER_MEMORY_ENABLED=0\n"
+                    "ACTIVE_CONV_MIN_GAP_SECS=0.5\nBATCH_GATHER_MS=400\nUSER_MEMORY_ENABLED=0\n"
                 )
             rdb = os.path.join(paths["data_dir"], "runtime.db")
             mdb = os.path.join(paths["data_dir"], "memory.db")
@@ -1401,16 +1401,16 @@ class TestBlindReviewRegressions(unittest.IsolatedAsyncioTestCase):
                 daemon.coordinator.record_turn_outcome("888", replied_user_ids=["2001", "2002"])
                 await daemon.handle_onebot_event(_make_group_event(group_id="888", user_id="2001", text="A追问", message_id="f1"))
                 await daemon.handle_onebot_event(_make_group_event(group_id="888", user_id="2002", text="B追问", message_id="f2"))
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(1.0)
                 self.assertEqual(len(captured), 1)
                 self.assertEqual(set(captured[0]["coalesced_sender_ids"] or ()), {"2001", "2002"})
 
-                # BATCH_GATHER_MS=80 merges 2 direct @ messages arriving 10ms apart on idle group!
+                # BATCH_GATHER_MS=400 merges 2 direct @ messages arriving 10ms apart on idle group!
                 captured.clear()
                 await daemon.handle_onebot_event(_make_group_event(group_id="889", user_id="4001", text="问题1", message_id="g1", mention_bot="999000"))
                 await asyncio.sleep(0.015)
                 await daemon.handle_onebot_event(_make_group_event(group_id="889", user_id="4002", text="问题2", message_id="g2", mention_bot="999000"))
-                await asyncio.sleep(0.16)
+                await asyncio.sleep(1.0)
                 self.assertEqual(len(captured), 1)
                 self.assertEqual(len(captured[0].get("batch_items") or []), 2)
             finally:

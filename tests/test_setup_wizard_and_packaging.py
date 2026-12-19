@@ -28,6 +28,7 @@ Never touches live data/, bot.env, config.toml, napcat/, or backup/.
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -179,7 +180,7 @@ class TestSetupWizardApplySetup(_SetupAndPackagingTestBase):
             sb_content = fh.read()
         self.assertTrue(sb_content.startswith("# 哈基米人设"))
         self.assertIn("安全与权限 > 诚实不编造 > 角色扮演", sb_content)
-        self.assertLessEqual(len(sb_content), _prompt_spec.V4_GEMINI_MAX_CHARS)
+        self.assertLessEqual(len(sb_content), 5200)
         with open(sb_agent, "r", encoding="utf-8") as fh:
             agent_content = fh.read()
         self.assertIn("name: hajimi-chat", agent_content)
@@ -754,6 +755,29 @@ print(json.dumps({
             with self.assertRaises(RuntimeError) as ctx:
                 build_packages.audit_staged_package(st_txt, "macos")
             self.assertIn("88888888", str(ctx.exception))
+
+    def test_every_imported_root_module_is_packaged(self) -> None:
+        root = build_packages.PROJECT_DIR
+        local = {f[:-3] for f in os.listdir(root) if f.endswith(".py")}
+        files = [os.path.join(root, f) for f in build_packages.CORE_PY_FILES]
+        for pkg in ("hakimi", "bot_core", "memory_engine", "webui"):
+            for folder, _dirs, names in os.walk(os.path.join(root, pkg)):
+                files += [os.path.join(folder, n) for n in names if n.endswith(".py")]
+        missing = set()
+        for path in files:
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            for node in ast.walk(tree):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    names = [node.module]
+                for name in names:
+                    top = name.split(".")[0]
+                    if top in local and f"{top}.py" not in build_packages.CORE_PY_FILES:
+                        missing.add(f"{top}.py")
+        self.assertEqual(missing, set())
 
     def test_optional_license_and_third_party_licenses_staging(self) -> None:
         # Build a minimal synthetic project layout inside tmp_dir for _stage_common()

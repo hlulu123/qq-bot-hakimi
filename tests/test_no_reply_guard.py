@@ -3132,7 +3132,7 @@ class TestRound9BlindAuditRegressions(unittest.TestCase):
             rt_db = os.path.join(td, "rt.db")
             mem_db = os.path.join(td, "mem.db")
             daemon = h_core.HakimiCoreDaemon(
-                project_dir=_ROOT,
+                project_dir=td,
                 runtime_db_path=rt_db,
                 mem_db_path=mem_db,
                 enable_ws=False,
@@ -3548,7 +3548,7 @@ class TestRound10BlindAuditRegressions(unittest.TestCase):
             rt_db = os.path.join(td, "rt.db")
             mem_db = os.path.join(td, "mem.db")
             daemon = h_core.HakimiCoreDaemon(
-                project_dir=_ROOT,
+                project_dir=td,
                 runtime_db_path=rt_db,
                 mem_db_path=mem_db,
                 enable_ws=False,

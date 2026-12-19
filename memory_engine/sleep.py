@@ -2336,6 +2336,17 @@ def run_sleep_cycle(
                 if not interrupted and not _check_and_renew_lease():
                     interrupted = True
 
+        # Link new event memories to what led to them (one model call; off with MEMORY_EVENT_CHAIN=0)
+        event_links = {"candidates": 0, "linked": 0}
+        if llm_fn is not False and not interrupted and not _is_interrupted() and _check_and_renew_lease():
+            try:
+                from memory_engine import event_links as _event_links
+                event_links = _event_links.link_new_events(
+                    db_path, lambda prompt, schema: _invoke_llm(prompt, schema, llm_fn), now_ts=now
+                )
+            except Exception as exc:  # noqa: BLE001 - never lose the rest of the cycle over links
+                event_links = {"candidates": 0, "linked": 0, "error": type(exc).__name__}
+
         # Phase 4: Optional embedding backfill (batched with per-iteration lease renewal)
         embed_backfill_error = ""
         if not interrupted and embedder.is_enabled():
@@ -2382,6 +2393,8 @@ def run_sleep_cycle(
             "conflicts_flagged": conflicts_flagged,
             "profiles_refreshed": profiles_refreshed,
             "embeddings_backfilled": embeddings_backfilled,
+            "events_linked": int(event_links.get("linked") or 0),
+            "event_link_candidates": int(event_links.get("candidates") or 0),
             "skipped_active_chats": sorted(skipped_active_chats),
             "interrupted": interrupted,
         }

@@ -35,6 +35,7 @@ import call_detect as _call
 import group_state as _group_state
 
 from . import onebot as _onebot
+from . import style_guard as _style_guard
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 MAX_RAW_IMAGE_BYTES = 12 * 1024 * 1024
@@ -2457,7 +2458,8 @@ async def build_turn_prompt(
         # The bot's own memory, every turn: read-only core from config + appendable notes from memory.db.
         try:
             identity_text, self_notes_text = await asyncio.to_thread(
-                _group_state.self_memory_text, str(bot_qq_id or ""), eff_env, _mem_db_path_for_state(mem_db_path)
+                _group_state.self_memory_text, str(bot_qq_id or ""), eff_env, _mem_db_path_for_state(mem_db_path),
+                chat_key,
             )
         except Exception:
             identity_text, self_notes_text = _group_state.identity_line(bot_qq_id, eff_env), ""
@@ -2754,6 +2756,24 @@ async def build_turn_prompt(
         and (not is_join)
     ):
         parts.append(_build_single_split_hint_block(max_bubbles=eff_single_max_bubbles))
+
+    if (
+        (not is_admin_dm)
+        and bool(enabled_flags.get("style_hygiene", True))
+        and bool((plugin_settings.get("style_hygiene") or {}).get("inject_motif_guard", True))
+    ):
+        own_recent = await asyncio.to_thread(
+            _style_guard.load_own_recent, str(runtime_db_path or _env.resolve_runtime_db_path()), chat_key
+        )
+        style_hint = _style_guard.build_style_hint(
+            own_recent,
+            motifs=_env.split_csv(eff_env.get("BOT_OVERUSED_MOTIFS") or _style_guard.DEFAULT_MOTIFS),
+            lookback=_env.safe_int(
+                eff_env.get("BOT_OVERUSED_LOOKBACK"), _style_guard.LOOKBACK, min_val=2, max_val=30
+            ),
+        )
+        if style_hint:
+            parts.append(style_hint)
 
     # Compute next incremental history watermark across injected history + current trigger event(s)
     wm_ts, wm_mid = (0.0, "") if eff_session_fresh else (eff_since_ts, eff_since_mid)

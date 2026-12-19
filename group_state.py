@@ -34,6 +34,9 @@ _CAP_OPEN = 300
 _CAP_ARCHIVE = 160
 _CAP_CLAIM = 200
 _CAP_RELATION = 240
+_CAP_BOND = 320
+_CAP_SELF = 360
+_CAP_CHANGE = 260
 _MAX_RELATIONS = 6
 _MAX_RECENT_PEOPLE = 5
 _MAX_OPEN = 4
@@ -218,9 +221,131 @@ _STRONG_RE = re.compile(r"(从来|绝对|再也|说到做到|发誓|不可能|�
 _PLAN_RE = re.compile(r"(去|搬|换|辞职|生日|读研|考研|结婚|面试|考试|出国|开始|打算|准备|下周|明天|周末)")
 
 
-def _ago(ts: Any, now: float) -> str:
+# "我们之间怎么样" / "你还记得我吗" / "你答应过我什么": about the bot and the person asking.
+_ASK_BOND_RE = re.compile(
+    r"我们(?:之间|俩|两个?|一起|以前|之前|第一次|认识|关系)|[你妳](?:和|跟|与)我(?!们)|我(?:和|跟|与)[你妳](?!们)|"
+    r"(?:记得|认识|了解|熟悉|讨厌|喜欢|想)我(?!们)|答应(?:过|了)?我|对我.{0,4}(?:印象|看法|评价|感觉)|我(?:对[你妳]|在[你妳]).{0,6}(?:怎么样|什么)|我是谁"
+)
+# "你熟不熟阿梨": about the bot and someone it names (the caller resolves the name into target_uids).
+_ASK_OTHER_BOND_RE = re.compile(r"[你妳].{0,6}(?:认识|熟|记得|喜欢|讨厌|了解|关系|印象|觉得|答应|玩过|一起)")
+# "你经历过什么" / "你第一次…" / "你以前…": the bot's own past.
+_ASK_SELF_PAST_RE = re.compile(
+    r"[你妳].{0,5}(?:经历|第一次|头一回|以前|之前|过去|小时候|记得|做过|玩过|去过|遇到|有没有|最难忘|最开心)"
+)
+_ASK_TASTE_RE = re.compile(r"[你妳].{0,4}?(怕|喜欢|爱|讨厌)")
+# "你是不是换模型了" / "你什么时候来的" / "怎么变笨了": how the bot itself changed over time.
+_ASK_CHANGE_RE = re.compile(
+    r"[你妳].{0,6}(?:以前|原来|当初|换了|换过|换成|变了|变笨|变聪明|变傻|变化|升级|更新|上线|出生|多大|几岁|来历|身世|哪个版本|几点来|哪天来)|"
+    r"(?:怎么|是不是|又|感觉).{0,4}变(?:笨|聪明|傻|了)|(?:什么时候|哪天|啥时候).{0,5}(?:来的|来这|出生|上线|进群)|[你妳]的?(?:历史|过去|生日)"
+)
+
+
+def _self_notes(conn: sqlite3.Connection, chat_key: str) -> List[Dict[str, Any]]:
+    """The bot's own notes that belong in this chat (what happened in another group stays there)."""
+    import group_memory as _gm
     try:
-        d = int((now - float(ts)) // 86400)
+        return [dict(n) for n in _gm.notes_for_chat(_gm.load_self_notes(conn), chat_key)]
+    except sqlite3.Error:
+        return []
+
+
+def _bot_moments(conn: sqlite3.Connection, chat_key: str, query: str, bot_names: Sequence[str], now: float) -> List[Dict[str, Any]]:
+    """What the bot lived through in this chat, taken from the memories already stored (asked for only).
+
+    A memory counts when it names the bot and was said to it; debts, bets, pacts and masters do not. With a
+    topic in the question the closest come first, otherwise the weightier ones, a different few each day.
+    """
+    import group_memory as _gm
+    called = [n for n in bot_names if n and n not in _BOT_GENERIC_WORDS]
+    likes = " OR ".join("text LIKE ?" for _ in called)
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, owner_uid, kind, text, importance, proof_count, occurred_at, updated_at, created_at, source_event_ids_json "
+        f"FROM memories WHERE status='active' AND kind IN ('episodic','joke','group_event') AND ({likes}) "
+        "AND COALESCE(disclosure_policy,'normal')='normal' AND source_event_ids_json LIKE ?",
+        (*[f"%{n}%" for n in called], f'%"{chat_key}:%'))] if called else []
+    rows = [r for r in rows if not (_gm.is_binding(r["text"]) or _gm.is_played_debt(r["text"]))]
+    marks = _source_marks(conn, [str(r["id"]) for r in rows], chat_key)
+    words = _SELF_FILLER_RE.sub(" ", _strip_names(query, bot_names)).split()
+    topic = set().union(*(_bigrams(w) for w in words)) if words else set()    # "画" alone is a topic too
+    out = []
+    for r in rows:
+        mark = marks.get(str(r["id"])) or ""
+        if "跟你说的" not in mark:
+            continue
+        try:
+            ts = time.mktime(time.strptime(str(r["occurred_at"] or "")[:10], "%Y-%m-%d"))
+        except (ValueError, OverflowError):
+            ts = float(r["created_at"] or 0)
+        out.append({**r, "ts": ts, "overlap": sum(t in r["text"].casefold() for t in topic),
+                    "dull": bool(_SELF_DULL_RE.search(r["text"]))})
+    if topic and not re.search(r"经历|难忘|印象|开心|故事", query or ""):    # asked about one thing: that or nothing
+        out = [r for r in out if r["overlap"]]
+    elif any(r["overlap"] for r in out):
+        out = [r for r in out if r["overlap"]]
+    if re.search(r"第一次|头一回|最早|刚来", query or ""):
+        out.sort(key=lambda r: (-r["overlap"], r["ts"]))
+        return out
+    out.sort(key=lambda r: (-r["overlap"], r["dull"], -int(r["importance"] or 0), -int(r["proof_count"] or 0), -r["ts"]))
+    if not (out and out[0]["overlap"]) and len(out) > 4:
+        pool = out[:24]
+        turn = int(now // 86400) * 4 % len(pool)
+        out = pool[turn:] + pool[:turn]
+    seen: Set[str] = set()    # one per person first
+    firsts = [r for r in out if not (str(r["owner_uid"] or r["id"]) in seen or seen.add(str(r["owner_uid"] or r["id"])))]
+    return firsts + [r for r in out if r not in firsts]
+
+
+_SELF_FILLER_RE = re.compile(
+    r"[你妳我]|经历|印象|深刻|难忘|开心|记得|记忆|以前|之前|过去|第一次|头一回|最早|有没有|有什么|什么|哪些|事情|事儿|过的?|"
+    r"昨天|今天|前天|刚才|刚刚|特别|最近|啥|不|没|了|"
+    r"被|给|人|谁|做|发生|遇到|时候|还|吗|呢|吧|啊|呀|的|是|在|最|事|讲讲|说说|聊聊|一下"
+)
+
+
+# Setup talk in front of the bot: remembered, but not what it would tell as its own story.
+_SELF_DULL_RE = re.compile(r"后端|套餐|额度|部署|模型|token|api|插件|订阅|配置|账号|计费|报错|消耗", re.I)
+
+
+def _strip_names(text: str, bot_names: Sequence[str]) -> str:
+    out = str(text or "")
+    for n in sorted(bot_names, key=len, reverse=True):
+        out = re.sub(re.escape(n), " ", out, flags=re.I)
+    return out
+
+
+def _source_marks(conn: sqlite3.Connection, mem_ids: Sequence[str], chat_key: str) -> Dict[str, str]:
+    """Same 〔#id·听谁说的〕 notes as recalled lines carry (see ``memory_engine.retrieve``)."""
+    try:
+        from memory_engine import retrieve as _retrieve
+        return _retrieve._load_source_marks(conn, mem_ids, chat_key)
+    except Exception:
+        return {}
+
+
+def _named_members(db_path: str, group_id: str, text: str) -> List[str]:
+    try:
+        from memory_engine import retrieve as _retrieve
+        return _retrieve.members_named(db_path, group_id, text)[:2]
+    except Exception:
+        return []
+
+
+def _first_days(conn: sqlite3.Connection, chat_key: str, uids: Sequence[str]) -> Tuple[str, Dict[str, str]]:
+    """(day the bot first spoke here, {uid: day this person first spoke here})."""
+    import group_memory as _gm
+    def day(sql: str, args: Sequence[Any]) -> str:
+        try:
+            r = conn.execute(sql, tuple(args)).fetchone()
+        except sqlite3.Error:
+            return ""
+        return _gm.cn_day(r[0]) if r and r[0] else ""
+    own = day("SELECT MIN(ts) FROM raw_messages WHERE chat_key=? AND role='assistant'", (chat_key,))
+    return own, {u: day("SELECT MIN(ts) FROM raw_messages WHERE sender_uid=? AND chat_key=?", (u, chat_key)) for u in uids}
+
+
+def _ago(ts: Any, now: float) -> str:
+    try:    # calendar days in Beijing: last night is "1天前" this noon, not "今天"
+        d = int((float(now) + 28800) // 86400) - int((float(ts) + 28800) // 86400)
     except (TypeError, ValueError):
         return ""
     if d <= 0:
@@ -296,7 +421,9 @@ def build_group_state(
     names = dict(names or {})
     bot = str(bot_qq_id or "")
     speakers = [u for u in dict.fromkeys(str(u) for u in speaker_uids) if u and u != bot]
-    targets = [u for u in dict.fromkeys(str(u) for u in target_uids) if u and u != bot and u not in speakers][:3]
+    ask_other = bool(_ASK_OTHER_BOND_RE.search(query_text or ""))
+    typed = _named_members(db_path, group_id, query_text) if ask_other and not target_uids else []
+    targets = [u for u in dict.fromkeys(str(u) for u in [*target_uids, *typed]) if u and u != bot and u not in speakers][:3]
     recent = [u for u in dict.fromkeys(str(u) for u in recent_uids)
               if u and u != bot and u not in speakers and u not in targets][:_MAX_RECENT_PEOPLE]
     cap_total = limit_chars or max_chars(env)
@@ -310,14 +437,26 @@ def build_group_state(
             rows = _fetch(conn, group_id=group_id, chat_key=chat_key, uids=speakers + targets + recent)
             state_rows = _fetch_state(conn, chat_key, speakers + targets + recent)
             rel_rows = _fetch_relations(conn, group_id, speakers + targets)
-            missing = {str(r.get(k) or "") for r in rel_rows for k in ("src_id", "dst_id")} - set(names) - {""}
+            notes = _self_notes(conn, chat_key)
+            ask_bond = bool(_ASK_BOND_RE.search(query_text or ""))
+            ask_other = bool(targets and ask_other)
+            ask_change = bool(_ASK_CHANGE_RE.search(query_text or ""))
+            cues = [w.strip() for w in str((env or os.environ).get("BOT_SOFT_CALL_CUES") or "").split(",") if w.strip()]
+            moments = _bot_moments(conn, chat_key, _strip_names(query_text, cues), bot_names, now) if (
+                _ASK_SELF_PAST_RE.search(query_text or "") and not (ask_bond or ask_change)) else []
+            bot_day, first_day = _first_days(
+                conn, chat_key, (speakers if ask_bond else []) + (targets if ask_other else [])
+            ) if (ask_bond or ask_other or ask_change) else ("", {})
+            marks = _source_marks(conn, [str(r.get("id") or "") for r in rows], chat_key)
+            missing = {str(r.get(k) or "") for r in rel_rows for k in ("src_id", "dst_id")}
+            missing = (missing | set(targets)) - {u for u, n in names.items() if n} - {""}
             if missing:
                 try:
                     ph = ",".join("?" * len(missing))
                     for r in conn.execute(
                         f"SELECT sender_uid, sender_name FROM raw_messages WHERE chat_key=? AND sender_uid IN ({ph}) "
                         f"AND sender_name != '' GROUP BY sender_uid", (chat_key, *missing)):
-                        names.setdefault(str(r["sender_uid"]), str(r["sender_name"]))
+                        names[str(r["sender_uid"])] = str(r["sender_name"])
                 except sqlite3.Error:
                     pass
         finally:
@@ -338,7 +477,7 @@ def build_group_state(
 
     def mem_entry(r: Dict[str, Any], private_tag: str) -> Dict[str, Any]:
         mids = _msg_ids(r.get("source_event_ids_json") or "", chat_key)
-        ref = f"〔#{field(mids[0], 24)}〕" if mids else ""
+        ref = marks.get(str(r.get("id") or "")) or (f"〔#{field(mids[0], 24)}〕" if mids else "")
         body = field(r.get("text"), 120)
         return {"key": f"m:{r.get('id')}", "body": body, "ts": r.get("updated_at") or 0,
                 "importance": r.get("importance") or 0, "seen": 1,
@@ -429,6 +568,11 @@ def build_group_state(
         open_lines.append(line)
         used_open += len(line) + 1
     sections["open"] = open_lines
+    sections.update(_own_sections(
+        notes, rows, speakers=speakers, targets=targets if ask_other else [], who=who, topic=topic, query=query_text,
+        bot_names=bot_names, shown=shown, ask_bond=ask_bond, ask_change=ask_change,
+        bot_day=bot_day, first_day=first_day, chat_key=chat_key, now=now, moments=moments,
+    ))
 
     shown_keys: Set[str] = set()
     speaker_lines: List[str] = []
@@ -501,6 +645,9 @@ def build_group_state(
     headers = {
         "meme": "[群约定与群梗]",
         "open": "[未完的事｜谁答应过什么还没兑现]",
+        "bond": "[你和TA之间｜你自己的经历]",
+        "self": "[你自己经历过的｜和这句话有关]",
+        "change": "[你自己的变化｜按时间]",
         "speaker": "[在场的人｜“本人原话”只证明他说过，不等于事实]",
         "mentioned": "",
         "archive": "[更早原话｜和这句话题对得上的]",
@@ -511,7 +658,7 @@ def build_group_state(
 
     def render_all() -> str:
         out: List[str] = []
-        for k in ("meme", "open", "speaker", "mentioned", "relation", "archive", "recent", "claim"):
+        for k in ("meme", "open", "bond", "self", "change", "speaker", "mentioned", "relation", "archive", "recent", "claim"):
             lines = sections.get(k) or []
             if not lines:
                 continue
@@ -523,7 +670,7 @@ def build_group_state(
         return "\n".join(out).strip()
 
     block = render_all()
-    for k in ("recent", "archive", "relation", "open", "mentioned"):
+    for k in ("recent", "archive", "relation", "self", "open", "mentioned"):
         if len(block) <= cap_total:
             break
         while sections.get(k) and len(block) > cap_total:
@@ -551,8 +698,116 @@ def build_group_state(
     return result
 
 
+def _own_sections(
+    notes: List[Dict[str, Any]], rows: List[Dict[str, Any]], *, speakers: Sequence[str], targets: Sequence[str],
+    who: Any, topic: Set[str], query: str, bot_names: Sequence[str], shown: str, ask_bond: bool, ask_change: bool,
+    bot_day: str, first_day: Dict[str, str], chat_key: str, now: float, moments: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, List[str]]:
+    """What the bot itself did, promised and went through — built from what is already stored.
+
+    ``bond``: the bot and this person: offers it made them (always, while open), plus shared moments when
+    they ask about it or the topic matches. No separate relationship table: shared moments are the bot's own
+    ``exp`` notes with that person and that person's memories in which the bot takes part.
+    """
+    import group_memory as _gm
+
+    def ref(mid: Any, ts: Any) -> str:
+        bits = [x for x in (_ago(ts, now), f"#{field(mid, 24)}" if mid else "") if x]
+        return f"〔{' '.join(bits)}〕" if bits else ""
+
+    def overlap(text: Any) -> int:
+        return len(_bigrams(str(text or "")) & topic)
+
+    called = [n.casefold() for n in bot_names if n and n not in ("机器人", "bot")]
+    bond: List[str] = []
+    used_ids: Set[Any] = set()
+    for uid in list(speakers)[:2] + list(targets)[:1]:
+        lines: List[str] = []
+        for p in _gm.live_promises(notes, uid, now)[:2]:
+            lines.append(f"- 你答应过TA：{re.sub('^答应(?:过|了)?', '', field(p.get('text'), 60))}，当时说的是“{field(p.get('quote'), 60)}”{ref(p.get('msg_id'), p.get('ts'))}")
+        asked = ask_bond if uid in speakers else True
+        if asked and first_day.get(uid):
+            lines.append(f"- 你在这个群最早见到TA：{first_day[uid]}")
+        shared: List[Tuple[float, str]] = []
+        for n in notes:
+            if _gm.note_kind(n) == "exp" and str(n.get("member_uid") or "") == uid:
+                ov = overlap(n.get("text"))
+                if asked or ov >= 2:
+                    shared.append((4 + 2 * min(ov, 3) + float(n.get("ts") or 0) / now, f"- {field(n.get('text'), 70)}{ref(n.get('msg_id'), n.get('ts'))}"))
+                    used_ids.add(n.get("id"))
+        for r in rows:
+            text = str(r.get("text") or "")
+            if (str(r.get("owner_uid") or "") != uid or str(r.get("disclosure_policy") or "normal") != "normal"
+                    or not any(n in text.casefold() for n in called) or is_claim_about_bot(text, bot_names)
+                    or (shown and text.strip() in shown)):
+                continue
+            ov = overlap(text)
+            if not asked:
+                continue
+            mids = _msg_ids(r.get("source_event_ids_json") or "", chat_key)
+            joke = "[梗]" if str(r.get("kind") or "") == "joke" else ""
+            score = 2 * min(ov, 3) + float(r.get("importance") or 0) / 5 + float(r.get("updated_at") or 0) / now
+            shared.append((score, f"- {joke}{field(text, 80)}{ref(mids[0] if mids else '', r.get('updated_at'))}"))
+        shared.sort(key=lambda x: -x[0])
+        lines += [ln for _, ln in shared[: 3 if asked else 1]]
+        if lines:
+            bond += ([f"## {who(uid)}"] if len(speakers) > 1 or uid in targets else []) + lines
+    out: Dict[str, List[str]] = {"bond": _fit(bond, _CAP_BOND)}
+
+    past = bool(_ASK_SELF_PAST_RE.search(query or "")) and not (ask_bond or ask_change)
+    own = sorted(
+        ((overlap(n.get("text")), float(n.get("ts") or 0), n) for n in notes
+         if _gm.note_kind(n) == "exp" and n.get("id") not in used_ids and (past or overlap(n.get("text")) >= 2)),
+        key=lambda x: (-x[0], -x[1]),
+    )
+    own_lines = [f"- {field(n.get('text'), 70)}{ref(n.get('msg_id'), n.get('ts'))}" for _, _, n in own[:2]]
+    # A taste it showed before comes back when the talk touches it, so it does not answer differently next time.
+    asked = _ASK_TASTE_RE.search(query or "")    # "你最怕的是什么来着" -> the note with 怕 in it
+
+    def taste(n: Dict[str, Any]) -> int:
+        return 2 * overlap(n.get("text")) + int(bool(asked and asked.group(1) in str(n.get("text") or "")))
+
+    liked = max((n for n in notes if _gm.note_kind(n) == "like" and taste(n)),
+                key=lambda n: (taste(n), int(n.get("seen") or 1), float(n.get("ts") or 0)), default=None)
+    if liked:
+        own_lines.insert(0, f"- 你以前说过：“{field(liked.get('quote') or liked.get('text'), 60)}”{ref(liked.get('msg_id'), liked.get('ts'))}")
+    in_bond = "\n".join(out["bond"])
+    for m in moments:
+        text = field(m["text"], 80)
+        if len(own_lines) >= 4:
+            break
+        if text not in in_bond and not (shown and text in shown):
+            own_lines.append(f"- {text}{ref((_msg_ids(m['source_event_ids_json'], chat_key) or [''])[0], m['ts'])}")
+    out["self"] = _fit(own_lines, _CAP_SELF)
+
+    if ask_change:
+        marks = sorted((n for n in notes if _gm.note_kind(n) == "identity"), key=lambda n: int(n.get("ts") or 0))
+        lines = [f"- {_gm.cn_day(n['ts'])} {field(n.get('text'), 60)}"
+                 for n in marks if n.get("ts")]
+        if len(lines) > 5:
+            lines = lines[:1] + lines[-4:]
+        if bot_day:
+            lines.append(f"- {bot_day} 你在这个群最早的一句话")
+            lines.sort(key=lambda s: s[2:12])
+        out["change"] = _fit(lines, _CAP_CHANGE)
+    return out
+
+
+def _fit(lines: Sequence[str], cap: int) -> List[str]:
+    out: List[str] = []
+    used = 0
+    for ln in lines:
+        if used + len(ln) + 1 > cap:
+            break
+        out.append(ln)
+        used += len(ln) + 1
+    while out and out[-1].startswith("## "):
+        out.pop()
+    return out
+
+
 def self_memory_text(bot_qq_id: str, env: Optional[Dict[str, Any]] = None,
-                     db_path: Optional[str] = None) -> Tuple[str, str]:
+                     db_path: Optional[str] = None, chat_key: str = "") -> Tuple[str, str]:
     """(read-only core from config — trusted, appendable notes from memory.db — data).
 
     The bot's own memory (GPT v3): rebuilt every turn, so new sessions never forget it.
@@ -569,7 +824,9 @@ def self_memory_text(bot_qq_id: str, env: Optional[Dict[str, Any]] = None,
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
             try:
-                notes = _gm.render_self_notes(_gm.load_self_notes(conn))
+                owner_dm = bool(owner_qq(env)) and chat_key == f"dm:{owner_qq(env)}"
+                notes = _gm.render_self_notes(
+                    _gm.everyday_notes(_gm.notes_for_chat(_gm.load_self_notes(conn), chat_key, owner_dm=owner_dm)))
             finally:
                 conn.close()
         except sqlite3.Error:

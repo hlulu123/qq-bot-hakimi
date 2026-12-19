@@ -393,7 +393,7 @@ CONFIG_SCHEMA = [
                 "default": "哈基米,及其猫,机器猫,本猫,紫毛猫,紫发猫",
                 "restart": "none",
                 "readers": ["hakimi/daemons/core.py"],
-                "desc": "群友提到这些称呼即视为明确点名，跳过潜水节流直接响应。",
+                "desc": "群友用这些称呼叫它时直接响应；只是聊到它不算。怎么算“在叫它”见「只认叫名字的位置」。",
             },
             {
                 "key": "BOT_SOFT_CALL_CUES",
@@ -402,7 +402,7 @@ CONFIG_SCHEMA = [
                 "default": "猫猫,小猫,小紫,紫毛,紫发,那只猫,某猫,咪咪,哈基,及其,猫娘",
                 "restart": "none",
                 "readers": ["hakimi/daemons/core.py"],
-                "desc": "疑似在提机器人但不一定直接叫它，触发软呼回合由模型判断是否搭话。",
+                "desc": "可能是在叫它、也可能叫别的猫的称呼。在叫人的位置出现时，由模型看上下文决定回不回。",
             },
             {
                 "key": "BOT_CALL_POSITION_ONLY",
@@ -411,7 +411,7 @@ CONFIG_SCHEMA = [
                 "default": "1",
                 "restart": "none",
                 "readers": ["call_detect.py", "hakimi/daemons/core.py"],
-                "desc": "开启(1)时称呼要在“叫人的位置”才算点名（整句就是称呼、后面跟你/在吗/帮我/标点、前面是问问/叫/喂）；只是提到、或「哈基米2号」「哈基米酱」这类别人的名字不算。关闭(0)恢复旧的“包含即点名”。",
+                "desc": "开启(1)时看称呼在句子里的位置：开头、停顿前后、「问问/叫/所有」后面算在叫它，拿不准的交给模型判断；句子中间顺带提到、「好多猫猫」「最强的哈基米」、以及「哈基米2号」「哈基米酱」这类别人的名字不算。关闭(0)恢复旧的“包含即点名”。",
             },
         ],
     },
@@ -1593,8 +1593,8 @@ CONFIG_SCHEMA = [
                 "type": "boolean",
                 "default": "1",
                 "restart": "none",
-                "readers": ["memory_engine/retrieve.py"],
-                "desc": "召回到一条事件记忆时，顺着整理时标的「接着哪条」把同一件事的起因、经过、结果按时间串成一行「[前后经过]」一起给模型；问「前因后果」时最多串两件事、每件六步，玩笑记忆不进线。关掉就只给单条。",
+                "readers": ["memory_engine/retrieve.py", "memory_engine/event_links.py"],
+                "desc": "召回到一条事件记忆时，顺着整理时标的「接着哪条」把同一件事的起因、经过、结果按时间串成一行「[前后经过]」一起给模型；问「前因后果」时最多串两件事、每件六步，玩笑记忆不进线。每晚整理时还会多用一次模型调用，把当天新记的事接到它的上一步。关掉就只给单条，晚上也不再串。",
             },
             {
                 "key": "MEMORY_RECALL_SEMANTIC",
@@ -1679,7 +1679,7 @@ CONFIG_SCHEMA = [
                 "default": "1",
                 "restart": "none",
                 "readers": ["group_memory.py", "memory_engine/consolidate.py"],
-                "desc": "复用每批记忆整理调用，顺便输出群状态增删改（成员卡、群梗、未完的事、别人对哈基米的说法、自我记忆），过闸门后写入并留可回滚的操作日志。",
+                "desc": "复用每批记忆整理调用，顺便输出群状态增删改（成员卡、群梗、未完的事、别人对哈基米的说法，以及哈基米自己的经历、答应过的事和喜好），过闸门后写入并留可回滚的操作日志。",
             },
             {
                 "key": "PEER_BOT_NOMINATE",
@@ -1710,7 +1710,7 @@ CONFIG_SCHEMA = [
                 "default": "1",
                 "restart": "none",
                 "readers": ["hakimi/daemons/core.py"],
-                "desc": "每周一次在凌晨 3~6 点把可追加的自我记忆压回 300 字内，并私聊主人删了什么；主人私聊发 /self undo 可退回。",
+                "desc": "每周一次在凌晨 3~6 点清掉过期的承诺，并把可追加的自我记忆压回 4000 字内（身份沿革不删），再私聊主人删了什么；主人私聊发 /self undo 可退回。",
             },
             {
                 "key": "CHAT_HISTORY_ENABLED",

@@ -952,6 +952,7 @@ class HakimiCoreDaemon:
         env = self._get_env()
         self.runtime_db_path = runtime_db_path or _rdb.resolve_db_path()
         self.mem_db_path = mem_db_path or _mem_db.resolve_db_path()
+        self._identity_seen: Dict[str, str] = {}
         self.api_host = api_host
         self.api_port = (
             int(api_port)
@@ -1755,6 +1756,7 @@ class HakimiCoreDaemon:
                     pass
                 try:
                     await self._maybe_weekly_self_prune()
+                    await self._note_identity_change()
                 except Exception as exc:
                     _log(f"self memory prune error: {_san.sanitize_error_text(exc)}")
                 try:
@@ -1810,6 +1812,24 @@ class HakimiCoreDaemon:
                 is_global_admin=True,
             )
         return rep
+
+    async def _note_identity_change(self) -> List[str]:
+        """Keep a dated note when the bot's chat model or name changes (read from config, never chat)."""
+        env = self._get_env()
+        current = {
+            "聊天模型": str(env.get("AGY_CHAT_MODEL") or "").strip(),
+            "名字": next(iter(_env.split_csv(env.get("BOT_CALL_NAMES", ""))), ""),
+        }
+        if current == self._identity_seen or not _mem_db.is_memory_enabled():
+            return []
+
+        def _run() -> List[str]:
+            with _mem_db.write_tx(self.mem_db_path) as conn:
+                return _gm.note_identity_change(conn, current)
+
+        changed = await asyncio.to_thread(_run)
+        self._identity_seen = current
+        return changed
 
     async def _self_memory_command(self, args: List[str]) -> str:
         """/self — show the bot's own memory; /self undo — undo the last prune or curator batch;
@@ -2767,19 +2787,12 @@ class HakimiCoreDaemon:
                     return
 
             # 5. Group dispatch decision (direct / defer_followup / defer_ambient / drop)
-            bot_names = tuple(
-                _env.split_csv(env.get("BOT_CALL_NAMES") or env.get("BOT_NAMES") or "哈基米,hajimi")
-                or ["哈基米", "hajimi"]
-            )
-            soft_cues = tuple(
-                _env.split_csv(env.get("BOT_SOFT_CALL_CUES") or "猫猫,小猫,小紫,紫毛,紫发,那只猫,某猫,咪咪,哈基,及其,猫娘")
-            )
             action, dispatch_reason = self.coordinator.decide_group_dispatch(
                 group_id=group_id,
                 user_id=user_id,
                 texts=texts,
-                bot_names=bot_names,
-                soft_call_cues=soft_cues,
+                bot_names=_call.bot_aliases(env),
+                soft_call_cues=_call.soft_cues(env),
                 listening_cfg=lcfg,
                 peer_bot_ids=_call.peer_bot_ids(env),
                 peer_bot_names=_call.peer_bot_names(env),
@@ -3741,7 +3754,7 @@ class HakimiCoreDaemon:
             if bu and bu != user_id and bu not in mcp_peer_uids:
                 mcp_peer_uids.append(bu)
         allow_mcp_images = bool(
-            ctx_media_v2 and (not is_ambient) and (not is_soft_call) and (not is_followup)
+            ctx_media_v2 and (not is_ambient) and (not is_followup)
         )
 
         cur_slot_id = str(getattr(acp_cli, "slot_id", "") or "").strip()
@@ -3845,7 +3858,8 @@ class HakimiCoreDaemon:
                 _log(f"trace={trace_id} chat={chat_key} acp_err={err} llm_ms={llm_ms}")
                 if is_group and (is_ambient or is_followup):
                     self._record_coordinator_outcome(
-                        group_id, is_ambient=is_ambient, is_followup=is_followup, is_silent=True
+                        group_id, is_ambient=is_ambient, is_followup=is_followup, is_silent=True,
+                        replied_user_ids=distinct_sender_ids,
                     )
                 if err in ("tool_call_aborted", "permission_request_rejected"):
                     self._session_history_watermarks.pop(chat_key, None)
@@ -3944,6 +3958,8 @@ class HakimiCoreDaemon:
                             followup_parts.append(followup_hdr)
                     if l_text:
                         followup_parts.append(l_text)
+                    if prepared.allow_web_search:
+                        followup_parts.append(f"[{_qq_lookup.WEB_SEARCH_TIP}]")
                     if next_allow_lookup:
                         followup_parts.append(
                             "[以上为内部查询结果，请结合上述内容回复（用 <reply>...</reply> 包裹）；如仍缺关键信息可再查一次]"

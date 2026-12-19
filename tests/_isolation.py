@@ -203,6 +203,8 @@ def isolated_project_env(tmp_dir=None, stub_services=False, extra_env=None):
         _maybe_patch("webui.stores", "CONFIG_TOML_PATH", paths["config_toml"])
         _maybe_patch("webui.stores", "DATA_DIR", paths["data_dir"])
         _maybe_patch("webui.stores", "BACKUP_DIR", paths["backup_dir"])
+        # Plugin/persona saves recompile the sandbox prompt; never let a test rewrite the live one.
+        _maybe_patch("webui.stores", "SANDBOX_DIR", os.path.join(paths["tmp_dir"], "chat-sandbox"))
         _maybe_patch("webui.stores", "WEBUI_PRESETS_PATH", paths["presets_file"])
         _maybe_patch(
             "webui.stores",

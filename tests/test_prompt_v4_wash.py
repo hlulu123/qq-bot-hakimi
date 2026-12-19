@@ -243,7 +243,9 @@ class TestGuardrail2V4ConstitutionSkillCardsAndSecurity(IsolatedProjectMixin, un
             workspace_text="## 二、你是谁\n- 我是哈基米。\n",
             enabled_plugins=all_enabled,
         )
-        self.assertLessEqual(len(rendered_full), prompt_spec.V4_GEMINI_MAX_CHARS)
+        # No cap in production (PROMPT_V4_MAX_CHARS unset); 12-19 restored the v1 shape rules and
+        # more examples, so the everything-on prompt may grow past the old 3500 but not without bound.
+        self.assertLessEqual(len(rendered_full), 4800)
         self.assertEqual(prompt_spec.V4_GEMINI_MAX_CHARS, 3500)
         self.assertIn("可用技能目录", rendered_full)
         self.assertIn("`meme`", rendered_full)

@@ -49,6 +49,8 @@ const GS_SOURCE_LABELS = {
   undo: '回滚',
   undo_member: '按人撤销',
 };
+const GS_SELF_KINDS = { exp: '经历', promise: '答应过', like: '喜好', identity: '自身变化' };
+
 const GS_OP_LABELS = {
   add: '新增',
   update: '更新',
@@ -1967,7 +1969,7 @@ export async function mount(container, ctx) {
             <span class="mono">S#${escapeHtml(String(it.id))}</span>
             ${gsChatKey === 'self' ? '' : `<span class="badge badge-sm ${it.block === 'claim' ? 'badge-amber' : 'badge-muted'}">${escapeHtml(it.block_label || it.block)}</span>`}
             ${who}
-            ${it.kind ? `<span class="badge badge-sm badge-outline">${escapeHtml(it.kind)}</span>` : ''}
+            ${it.kind ? `<span class="badge badge-sm badge-outline">${escapeHtml((isSelf && GS_SELF_KINDS[it.kind]) || it.kind)}</span>` : ''}
             ${it.sensitive ? '<span class="badge badge-sm badge-danger" title="敏感自述：只在本人说话时带">敏感</span>' : ''}
             ${it.pinned ? '<span class="badge badge-sm badge-violet">已钉住</span>' : ''}
             ${it.seen > 1 ? `<span title="旁观者又看到同样的话">×${escapeHtml(String(it.seen))}</span>` : ''}
@@ -2111,7 +2113,7 @@ export async function mount(container, ctx) {
       <div class="card">
         <div class="card-header row-between">
           <h3 class="card-title">每轮实际带上的可追加部分</h3>
-          <button type="button" class="btn btn-secondary btn-xs" id="mem-gs-prune" ${gsBusy ? 'disabled' : ''} title="和每周凌晨的修剪一样：钉住的保留，其余按出现次数和新旧压回 300 字内">${createIcon('archive', 12)} 立即修剪</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="mem-gs-prune" ${gsBusy ? 'disabled' : ''} title="和每周凌晨的修剪一样：钉住的保留，其余按出现次数和新旧压回 4000 字内">${createIcon('archive', 12)} 立即修剪</button>
         </div>
         <div class="card-body"><pre class="mono text-xs" style="white-space:pre-wrap;margin:0;">${escapeHtml(gsData.self_notes_rendered || '（暂无）')}</pre></div>
       </div>` : '';
@@ -2275,7 +2277,7 @@ export async function mount(container, ctx) {
       if (gsBusy) return;
       const ok = await confirmModal({
         title: '立即修剪自我记忆？',
-        message: '和每周凌晨的修剪一样：钉住的保留，其余按出现次数和新旧压回 300 字内，多出来的收进归档。可在改动日志里回滚；这次之后每周修剪会从现在重新计时。',
+        message: '和每周凌晨的修剪一样：钉住的保留，其余按出现次数和新旧压回 4000 字内，多出来的收进归档。可在改动日志里回滚；这次之后每周修剪会从现在重新计时。',
         confirmText: '修剪',
       });
       if (!ok || destroyed) return;
@@ -2283,7 +2285,7 @@ export async function mount(container, ctx) {
       try {
         const res = await apiPost('/api/memories/gstate/prune-self', {});
         const removed = Array.isArray(res?.removed) ? res.removed.length : 0;
-        showToast(removed ? `修剪完成：留下 ${(res.kept || []).length} 条，收起 ${removed} 条` : '不用修剪：都在 300 字以内', removed ? 'success' : 'info');
+        showToast(removed ? `修剪完成：留下 ${(res.kept || []).length} 条，收起 ${removed} 条` : '不用修剪：都在 4000 字以内', removed ? 'success' : 'info');
       } catch (err) {
         showToast(`修剪失败：${err.message}`, 'error');
       } finally {

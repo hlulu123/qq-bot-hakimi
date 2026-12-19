@@ -12,8 +12,7 @@ class StyleHygienePlugin(BotPlugin):
     category = "enhancement"
     order = 10
     description = (
-        "提供本地零 Token 短句口语化后处理；在 lean/full 与管理员私聊模式下还会注入 [回复风格] 复述提醒及口癖/垫词防重警告。"
-        "V4 群聊/普通私聊模式由顶部静态宪法与 20 轮净身洗白控制风格漂移，仅保留本地口语化后处理（零 Token）。"
+        "提供本地零 Token 短句口语化后处理；并在最近几条回复出现重复口头禅、固定开头、句句带语气词或连着叠三截时，给下一轮加一行「换个说法」提醒（没重复就不加）。"
     )
     author = "内置"
     builtin = True
@@ -28,7 +27,7 @@ class StyleHygienePlugin(BotPlugin):
         "per_session_tokens": 0,
         "background_llm": False,
         "extra_turns": False,
-        "summary": "V4 模式下仅走零 Token 本地后处理；lean/full 与管理员私聊每轮注入 328~416 字风格与防重提醒",
+        "summary": "本地后处理零 Token；只有最近的回复出现重复时，才给这一轮加约 20~60 字的「换个说法」提醒",
     }
 
     settings_schema = (
@@ -41,10 +40,10 @@ class StyleHygienePlugin(BotPlugin):
         },
         {
             "key": "inject_motif_guard",
-            "label": "注入高频口癖与开头垫词防重提示（V4 模式下自动跳过）",
+            "label": "最近用过的口头禅提醒模型换个说法",
             "type": "bool",
             "default": True,
-            "description": "V4 模式靠净身洗白控漂移不注入负向提醒；在 lean/full/v2 下命中高频词时追加约 45~85 字纠偏",
+            "description": "看机器人自己最近几条回复，命中重复才追加一行；词库和条数由 BOT_OVERUSED_MOTIFS / BOT_OVERUSED_LOOKBACK 控制",
         },
         {
             "key": "casual_postprocess",

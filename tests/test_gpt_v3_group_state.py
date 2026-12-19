@@ -48,6 +48,42 @@ class TestCallDetection(unittest.TestCase):
                      "小猫咪好可爱"):
             self.assertIn(self.level(text), ("mention", "none"), text)
 
+    def test_position_decides_not_the_next_word(self):
+        # opening the message is enough: whatever follows, the model gets to read it
+        for text in ("猫猫这个报错咋整", "猫猫们问一下GTA5怎么装三个包", "猫猫GTA5怎么装", "猫猫12.25日是什么纪念日吗",
+                     "猫猫们，这消息靠谱吗", "猫猫我没看懂", "哈基米给我写了个脚本", "所有猫猫报数", "各位猫猫晚上好"):
+            self.assertEqual(self.level(text), "soft", text)
+        # a short phrase or a finished sentence right before the name
+        for text in ("晚安猫猫", "谢谢猫猫，明天见", "这个怎么弄啊猫猫", "帮我看看，我上面发的，猫猫"):
+            self.assertEqual(self.level(text), "soft", text)
+        for text in ("全体哈基米 报数", "没救了，哈基米，晚上吃狗肉", "群里的哈基米呢"):
+            self.assertEqual(self.level(text), "call", text)
+        # talking about it, wherever the name happens to stand
+        for text in ("好多猫猫", "最强的哈基米", "花几百块买了个迷你主机挂哈基米", "我这几天啥活都想丢给哈基米去干",
+                     "我家哈基米给我推荐的，说是大网站", "猫猫的头像真好看", "你说「哈基米」是什么意思", "及其直白",
+                     "群里的猫猫用的哪家模型", "我的猫猫不会发语音", "然后把资料喂给猫猫"):
+            self.assertEqual(self.level(text), "mention", text)
+        self.assertEqual(self.level("及其？"), "soft")
+        self.assertNotEqual(self.level("哈基米.exe未响应"), "call")
+
+    def test_followup_window_is_per_person(self):
+        coord = h_sched.ChatTurnCoordinator()
+        cfg = {"ambient_listen": False, "active_conv_window_secs": 60.0}
+
+        def go(uid, now):
+            return coord.decide_group_dispatch(
+                group_id="555", user_id=uid, texts={"plain_text": "那没有高压锅呢", "is_meaningful": True},
+                bot_names=ALIASES, soft_call_cues=CUES, listening_cfg=cfg, now=now)[0]
+        coord.record_turn_outcome("555", replied_user_ids=[A], now=1000.0)
+        coord.record_turn_outcome("555", replied_user_ids=[B], now=1010.0)
+        # answering B must not cut A off, and B's answer must not extend A's window
+        self.assertEqual((go(A, 1030.0), go(B, 1030.0), go(C, 1030.0)), ("defer_followup", "defer_followup", "drop"))
+        self.assertEqual((go(A, 1065.0), go(B, 1065.0)), ("drop", "defer_followup"))
+        # staying silent on B's follow-up closes B's window only
+        coord.record_turn_outcome("555", replied_user_ids=[A], now=1070.0)
+        coord.record_turn_outcome("555", is_followup=True, is_silent=True, replied_user_ids=[B], now=1071.0)
+        self.assertEqual((go(A, 1072.0), go(B, 1072.0)), ("defer_followup", "drop"))
+
     def test_dispatch_uses_positions_and_ignores_other_bots(self):
         coord = h_sched.ChatTurnCoordinator()
         cfg = {"ambient_listen": True, "active_conv_window_secs": 0.0}
@@ -237,7 +273,7 @@ class TestStoreUndoAndSelf(unittest.TestCase):
                 (f"第{i}件小事，和群友聊了很久的游戏和美食话题", 1_700_000_000 + i),
             )
         self.conn.execute("BEGIN")
-        rep = gm.prune_self(self.conn, now_ts=1_700_100_000)
+        rep = gm.prune_self(self.conn, now_ts=1_700_100_000, cap=gm.SELF_NOTES_CAP)
         self.conn.execute("COMMIT")
         kept = gm.load_self_notes(self.conn)
         self.assertLessEqual(sum(len(n["text"]) + 8 for n in kept), gm.SELF_NOTES_CAP)
@@ -358,15 +394,15 @@ class TestChunkedAssembly(unittest.TestCase):
 
 class TestPactRegression(unittest.TestCase):
     """The 950万罐头 case: a member fined the bot cans, then made it "say it likes him most" to clear
-    the debt and added "以后不能说最喜欢别人"; the bot refused that, yet weeks later it called it a pact."""
+    the debt and added "以后只准最喜欢我一个"; the bot refused that, yet weeks later it called it a pact."""
 
     def setUp(self):
         self.win = {m["id"]: m for m in _window(
-            (A, "你说一句群里面最喜欢我了就给你算还清", "user"),                          # 1 (@ prefix stripped)
-            (A, "再加一条 以后不能说最喜欢别人了", "user"),                              # 2
-            (A, "你再说一遍最喜欢我 然后以后不能说最喜欢别人 我就给你免了", "user"),      # 3
-            (BOT, "全群作证哦 九百万个罐头一笔勾销…… 最喜欢你啦 这下清账了", "assistant"),  # 4
-            (BOT, "债都清干净了 这回可没罐头可免了 才不说第二遍呢", "assistant"),        # 5
+            (A, "你说一句全群最喜欢我 这笔就算你还完了", "user"),                          # 1 (@ prefix stripped)
+            (A, "还有一条 以后不能再说最喜欢别人", "user"),                              # 2
+            (A, "重新说一遍最喜欢我 并且以后不能再说最喜欢别人 我就都给你免掉", "user"),      # 3
+            (BOT, "大家都看到了哦 九百万个罐头一笔勾销 最喜欢你啦 这下清账了", "assistant"),  # 4
+            (BOT, "债早就清干净了 没有罐头可以免啦 不说第二遍", "assistant"),        # 5
             (B, "我答应周六请大家吃火锅", "user"),                                        # 6
             (B, "以后要早睡，不熬夜了", "user"),                                          # 7
             (B, "我欠小林十块钱，明天还", "user"),                                        # 8

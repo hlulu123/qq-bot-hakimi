@@ -450,6 +450,55 @@ def parse_chat_key(chat_key: str) -> tuple[bool, str, str]:
 # Numeric, Date & Timestamp Clamping (MEM-H2, MEM-M4)
 # ---------------------------------------------------------------------------
 
+# The consolidation model names categories freely: 2127 active rows had several hundred spellings
+# ("tech" / "技术" / "技术折腾"), so the per-category diversity cap and the WebUI filter saw them all
+# as different things. First match wins, so the narrower groups come first.
+MEMORY_CATEGORIES: tuple[str, ...] = (
+    "称呼", "身份", "宠物", "机器人", "订阅账号", "设备", "游戏", "学业", "工作", "互动梗", "群里的事",
+    "AI使用", "技术", "工具", "计划", "偏好", "习惯", "观点", "消费", "兴趣", "关系", "生活", "经历", "其他",
+)
+_CATEGORY_RULES: tuple[tuple[str, str], ...] = (
+    (r"称呼|外号|昵称|别名|nickname|alias", "称呼"),
+    (r"身份|个人信息|基本信息|学历|年龄|生日|personal|identity|profile|居住|地区|所在地|location|background|背景", "身份"),
+    (r"宠物|养猫|pet", "宠物"),
+    (r"机器人|机器猫|bot", "机器人"),
+    (r"订阅|账号|封号|风控|支付|额度|套餐|subscription|account|billing|payment|quota", "订阅账号"),
+    (r"设备|外设|硬件|手机|电脑|device|hardware", "设备"),
+    (r"游戏|gam(?:e|ing)", "游戏"),
+    (r"学业|学习|考试|学校|专业|教育|study|school|education", "学业"),
+    (r"工作|职业|实习|work|job|career", "工作"),
+    (r"梗|玩笑|调侃|整活|^互动$|joke|meme|interaction", "互动梗"),
+    (r"群|讨论|社区|社交|趣事|吐槽|闲聊|discussion|group|social|community|事件|event", "群里的事"),
+    (r"ai|模型|llm|提示词|model", "AI使用"),
+    (r"技术|开发|编程|代码|项目|部署|配置|代理|网络|运维|tech|dev|coding|project", "技术"),
+    (r"工具|软件|tool|software", "工具"),
+    (r"计划|打算|规划|日程|需求|愿望|plan", "计划"),
+    (r"偏好|喜好|preference", "偏好"),
+    (r"习惯|作息|habit|routine", "习惯"),
+    (r"观点|看法|想法|评价|态度|opinion|view", "观点"),
+    (r"消费|购物|财务|交易|投资|consum|transaction|shopping|purchase|finance", "消费"),
+    (r"兴趣|爱好|音乐|动漫|番剧|hobby|interest", "兴趣"),
+    (r"关系|家庭|家人|朋友|感情|情感|relation|family|friend", "关系"),
+    (r"生活|日常|健康|饮食|美食|出行|life|daily|health|food", "生活"),
+    (r"经历|经验|动态|近况|体验|使用|活动|竞赛|咨询|折腾|创作|experience|status|activity|usage|achievement|creative", "经历"),
+    (r"技能|能力|证书|性格|skill", "身份"),
+)
+
+
+def canonical_category(raw: Any) -> str:
+    """Map a free-form category onto ``MEMORY_CATEGORIES``; unknown names are kept as they are."""
+    cat = str(raw or "").strip()
+    if not cat or cat in MEMORY_CATEGORIES:
+        return cat or "其他"
+    if cat in ("未完话题", "约定"):
+        return cat
+    low = cat.lower().replace("_", " ")
+    for pat, name in _CATEGORY_RULES:
+        if re.search(pat, low):
+            return name
+    return cat
+
+
 def clamp_confidence(
     val: Any,
     default: float = 0.8,
