@@ -50,6 +50,8 @@ CORE_PY_FILES = [
     "qq_actions.py",
     "group_requests.py",
     "chat_history.py",
+    "history_fts.py",
+    "group_state.py",
     "sticker_library.py",
     "user_memory.py",
     "repeat_chain.py",
@@ -141,6 +143,8 @@ def _load_forbidden_strings():
     _add(env_data.get("BOT_QQ_ID"))
     _add_csv(env_data.get("ADMIN_QQ_IDS"))
     _add_csv(env_data.get("IGNORED_BOT_QQ_IDS"))
+    _add_csv(env_data.get("PEER_BOT_QQ_IDS"))
+    _add(env_data.get("BOT_OWNER_QQ"))
     _add(env_data.get("NAPCAT_TOKEN"))
     _add(env_data.get("MEMORY_EMBED_API_KEY"))
     _add(env_data.get("MEMORY_EMBED_URL"))

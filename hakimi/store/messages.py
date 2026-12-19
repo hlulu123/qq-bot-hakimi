@@ -54,6 +54,14 @@ def _is_admin_dm_chat_key(chat_key: str) -> bool:
         return False
 
 
+def _hidden_ids(conn: Any, chat_key: str) -> set:
+    """Message ids of ``chat_key`` withdrawn on QQ / hidden by the owner (empty when the table is absent)."""
+    try:
+        return {str(x[0]) for x in conn.execute("SELECT message_id FROM hk_recalled WHERE chat_key = ?", (chat_key,))}
+    except Exception:
+        return set()
+
+
 def _fetch_clean_batches(
     conn: Any,
     sql_no_limit: str,
@@ -63,11 +71,16 @@ def _fetch_clean_batches(
     privileged: bool,
     max_scan: int = 2000,
 ) -> List[Dict[str, Any]]:
-    """Fetch up to ``limit`` clean rows in batches so polluted historical bot rows never truncate results."""
+    """Fetch up to ``limit`` clean rows in batches so polluted historical bot rows never truncate results.
+
+    Messages withdrawn on QQ or hidden by the owner (``hk_recalled``) are skipped as well, so they never
+    reach the model's per-turn context either (history lookups already hide them).
+    """
     lim = max(1, int(limit))
     batch_sz = max(lim * 2, 40)
     out: List[Dict[str, Any]] = []
     offset = 0
+    hidden_by_chat: Dict[str, set] = {}
     while len(out) < lim and offset < max_scan:
         rows = conn.execute(f"{sql_no_limit} LIMIT ? OFFSET ?", (*params, batch_sz, offset)).fetchall()
         if not rows:
@@ -75,6 +88,11 @@ def _fetch_clean_batches(
         offset += len(rows)
         for r in rows:
             if r["is_bot"] and _san.is_history_control_text(r["text"], privileged=privileged):
+                continue
+            ck = str(r["chat_key"] or "")
+            if ck not in hidden_by_chat:
+                hidden_by_chat[ck] = _hidden_ids(conn, ck)
+            if hidden_by_chat[ck] and str(r["message_id"] or "") in hidden_by_chat[ck]:
                 continue
             out.append(dict(r))
             if len(out) >= lim:
@@ -490,7 +508,8 @@ def get_by_message_id(
             "SELECT * FROM messages WHERE chat_key = ? AND message_id = ? LIMIT 1",
             (ck, mid),
         ).fetchone()
-    if row is None:
+        hidden = _hidden_ids(conn, ck) if row is not None else set()
+    if row is None or mid in hidden:
         return None
     if row["is_bot"] and _san.is_history_control_text(row["text"], privileged=priv):
         return None

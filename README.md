@@ -152,7 +152,7 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTT
 
 - 管理员要让机器人干本地任务（改文件、写代码、跑脚本），请务必**私聊机器人**。
 - 所有本地端口（NapCat `3000` / `3001` / `6099`、WebUI `8765`、Core Control API `9820`）默认**仅绑定 `127.0.0.1`**，局域网设备无法访问。
-- WebUI 与 Control API 均启用本地随机 Bearer Token 鉴权（`data/run/webui.token`、`data/run/core.token`，`0o600` 权限）与 CSRF 防护；第三方扩展插件在剥离敏感环境变量的独立子进程（`plugin_host.py`）中按需运行。
+- WebUI 只监听本机时默认免登录（要令牌就在启动环境里设 `WEBUI_REQUIRE_AUTH=1`，`--allow-remote` 远程监听始终强制令牌）；Control API 启用本地随机 Bearer Token 鉴权（`data/run/core.token`，`0o600` 权限）；两者都有 Host/CSRF 防护；第三方扩展插件在剥离敏感环境变量的独立子进程（`plugin_host.py`）中按需运行。
 
 ### 插件化管理与 Token 省流（热生效）
 

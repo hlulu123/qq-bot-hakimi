@@ -458,7 +458,8 @@ class TestElasticCapsuleAndReadOnlyMCP(unittest.TestCase):
                     is_first_turn=True,
                     session_is_fresh=True,
                     mcp_pull_enabled=True,
-                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "1"},
+                    # the cap is pinned to the old 10 here: this test is about the seam + omission note
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "1", "GROUP_UNSEEN_MAX": "10"},
                     runtime_db_path=self.rt_db,
                     mem_db_path=self.mem_db,
                 )
@@ -467,7 +468,14 @@ class TestElasticCapsuleAndReadOnlyMCP(unittest.TestCase):
         self.assertIn("<data src=handoff>", txt_fresh)
         self.assertIn("前12条聊了周末去爬山", txt_fresh)
         self.assertNotIn("<data src=continuity>", txt_fresh)
-        self.assertNotIn("历史消息第12条", txt_fresh)
+        # Pre-cutoff lines never leak into <data src=history>; they come once, labelled, in handoff_raw
+        hist_part = txt_fresh.split("<data src=history>", 1)[1].split("</data>", 1)[0]
+        self.assertNotIn("历史消息第12条", hist_part)
+        raw_part = txt_fresh.split("<data src=handoff_raw>", 1)[1].split("</data>", 1)[0]
+        self.assertIn("历史消息第1条", raw_part)
+        self.assertIn("历史消息第12条", raw_part)
+        self.assertNotIn("历史消息第13条", raw_part)
+        self.assertLess(txt_fresh.index("<data src=handoff>"), txt_fresh.index("<data src=handoff_raw>"))
         # P2+P4 (Section 4.1 & 7.4): unified unseen window cap (10) + omission notice for earlier 8 messages
         self.assertIn("历史消息第21条", txt_fresh)
         self.assertIn("历史消息第30条", txt_fresh)
@@ -490,12 +498,15 @@ class TestElasticCapsuleAndReadOnlyMCP(unittest.TestCase):
                     is_first_turn=True,
                     session_is_fresh=True,
                     mcp_pull_enabled=True,
-                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "1", "UNSEEN_WINDOW_ENABLED": "0"},
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "1", "UNSEEN_WINDOW_ENABLED": "0",
+                         "ROLLOVER_HANDOFF_RAW_LINES": "0"},
                     runtime_db_path=self.rt_db,
                     mem_db_path=self.mem_db,
                 )
             )
         self.assertIn("历史消息第13条", prep_legacy_seam.blocks[0]["text"])
+        self.assertNotIn("<data src=handoff_raw>", prep_legacy_seam.blocks[0]["text"])
+        self.assertNotIn("历史消息第12条", prep_legacy_seam.blocks[0]["text"])
 
         # 3) Normal Admin DM coding turn: zero memory query & zero untrusted taint!
         adm_ev = {
@@ -948,23 +959,40 @@ class TestElasticCapsuleAndReadOnlyMCP(unittest.TestCase):
             adm_sess = store_sess.get_session("dm:88888", db_path=self.rt_db)
             self.assertIn("sticker_chat_metadata", adm_sess["untrusted_taint"])
 
-            # 4th call in same turn on g:111 hits MAX_MCP_CALLS_PER_TURN=3 cap cleanly
-            g111_third = json.dumps(
+            # Calls beyond MAX_MCP_CALLS_PER_TURN on g:111 hit the per-turn cap cleanly (2 calls used above)
+            extra_cards = ["meme", "poke", "react", "reply_at", "image", "history", "wiki"]
+            remaining_slots = max(0, hakimi_core.MAX_MCP_CALLS_PER_TURN - 2)
+            for idx_c in range(remaining_slots):
+                g111_extra = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 15 + idx_c,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "qq_lookup",
+                            "arguments": {"kind": "skill", "card_id": extra_cards[idx_c]},
+                            "_meta": {"antigravity.google/conversation_id": sid_g111},
+                        },
+                    }
+                ).encode("utf-8")
+                st_ex, raw_ex = _raw_req("POST", g111_extra, {"Authorization": slot1_auth})
+                self.assertEqual(st_ex, 200)
+                self.assertFalse(json.loads(raw_ex)["result"]["isError"])
+            g111_over = json.dumps(
                 {
                     "jsonrpc": "2.0",
-                    "id": 15,
+                    "id": 30,
                     "method": "tools/call",
                     "params": {
                         "name": "qq_lookup",
-                        "arguments": {"kind": "skill", "card_id": "meme"},
+                        "arguments": {"kind": "skill", "card_id": extra_cards[remaining_slots]},
                         "_meta": {"antigravity.google/conversation_id": sid_g111},
                     },
                 }
             ).encode("utf-8")
-            _raw_req("POST", g111_third, {"Authorization": slot1_auth})
-            st_4th, raw_4th = _raw_req("POST", g111_third, {"Authorization": slot1_auth})
-            self.assertEqual(st_4th, 200)
-            self.assertTrue(json.loads(raw_4th)["result"]["isError"])
+            st_over, raw_over = _raw_req("POST", g111_over, {"Authorization": slot1_auth})
+            self.assertEqual(st_over, 200)
+            self.assertTrue(json.loads(raw_over)["result"]["isError"])
 
             # 4) Admin DM taint carry-forward across auto-rotation & /compact, cleared ONLY on explicit /new!
             async def _spawn_fake(*, privileged: bool, allow_local_tools=None):

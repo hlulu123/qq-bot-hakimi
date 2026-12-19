@@ -182,6 +182,7 @@ class TestWebUIRuntimeAndSyncEndpoints(IsolatedProjectMixin, unittest.TestCase):
             extra_env={
                 "WEBUI_AUTH_TOKEN": self.AUTH_TOKEN,
                 "WEBUI_NO_AUTH": "",
+                "WEBUI_REQUIRE_AUTH": "1",
                 "WEBUI_ALLOW_REMOTE": "",
             },
         )
@@ -518,6 +519,53 @@ class TestWebUIFrontendHierarchyAndCSP(unittest.TestCase):
             [],
             f"Unmapped non-memory CONFIG_SCHEMA keys: {unmapped_non_memory}",
         )
+
+    def test_mcp_and_bot_name_webui_sync(self):
+        schema_map = {
+            item["key"]: item
+            for grp in config_schema.CONFIG_SCHEMA
+            for item in grp.get("fields", grp.get("items", []))
+        }
+        self.assertIn("BOT_NAME", schema_map)
+        self.assertEqual(schema_map["BOT_NAME"]["restart"], "none")
+        self.assertIn("BOT_MCP_MAX_CALLS_PER_TURN", schema_map)
+        self.assertEqual(schema_map["BOT_MCP_MAX_CALLS_PER_TURN"]["restart"], "none")
+        self.assertEqual(schema_map["BOT_MCP_MAX_CALLS_PER_TURN"]["default"], "5")
+
+        # Structured log parsing for MCP qq_lookup, chat-history search & tool_call_aborted
+        e_abort = webui_services.parse_native_log_line(
+            "hakimi-core",
+            "[2026-12-08 08:02:30] [hakimi-core] trace=62ecb83a0136 chat=g:500000001 acp_err=tool_call_aborted llm_ms=18560",
+        )
+        self.assertEqual(e_abort["level"], "WARN")
+        self.assertEqual(e_abort["fields"].get("chat"), "g:500000001")
+
+        e_mcp = webui_services.parse_native_log_line(
+            "hakimi-core",
+            "[2026-12-08 08:04:14] [hakimi-core] mcp qq_lookup chat=g:500000001 kind=history matched=4 dup=False refunded=False elapsed_ms=133.6",
+        )
+        self.assertEqual(e_mcp["level"], "INFO")
+        self.assertEqual(e_mcp["fields"].get("kind"), "history")
+        self.assertEqual(e_mcp["fields"].get("matched"), "4")
+        self.assertEqual(e_mcp["fields"].get("duration"), "133.6ms")
+
+        e_hist = webui_services.parse_native_log_line(
+            "hakimi-core",
+            "[chat-history] search chat=g:500000001 N=28295 hits=4 shown=4 order=oldest elapsed_ms=39.4",
+        )
+        self.assertEqual(e_hist["fields"].get("hits"), "4")
+        self.assertEqual(e_hist["fields"].get("order"), "oldest")
+        self.assertEqual(e_hist["fields"].get("duration"), "39.4ms")
+
+        with open(os.path.join(self.STATIC_DIR, "views", "logs.js"), "r", encoding="utf-8") as fh:
+            logs_js = fh.read()
+        self.assertIn('value="lookup"', logs_js)
+        self.assertIn("tool_call_aborted", logs_js)
+
+        with open(os.path.join(self.STATIC_DIR, "views", "sessions.js"), "r", encoding="utf-8") as fh:
+            sess_js = fh.read()
+        self.assertIn("data/runtime.db", sess_js)
+        self.assertNotIn("data/chat_history.db", sess_js)
 
 
 if __name__ == "__main__":

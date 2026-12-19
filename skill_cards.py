@@ -120,7 +120,7 @@ SKILL_CARDS: Tuple[Dict[str, Any], ...] = (
             ),
             (
                 "reply_quote",
-                "- 引用回复：`[[QQ:reply msg_id=消息ID]]`（群聊多线程插话时精准指向某条消息）",
+                "- 引用回复：`[[QQ:reply msg_id=消息ID]]`（放在回复或某一段开头；本群任何带编号的消息都能引：眼前的、翻记录翻到的旧消息、群状态里 #编号 的原话，翻旧账接旧梗时用）",
             ),
             (
                 "recall_self",
@@ -142,7 +142,7 @@ SKILL_CARDS: Tuple[Dict[str, Any], ...] = (
         "cap_lines": (
             (
                 "chat_history_lookup",
-                '- 翻查记录：`[[QQ:history q="关键词" who="发言人" since="昨天" n=12]]` 或 `[[QQ:history around=#消息ID n=10]]`（仅查当前会话；需要查时先只输出指令，系统回传原文后再自然作答，不提及查库过程）',
+                '- 翻查记录：优先调 qq_lookup，参数 `{"kind":"history","query":"短词"}`（工具列表里有 `mcp_hakimi_ro_qq_lookup` 就直接调它，没有就用 `call_mcp_tool(ServerName="hakimi_ro", ToolName="qq_lookup", Arguments={…})`；可用 `who="self"/昵称`、`order="oldest"` 查最初/最早、`around="消息ID"` 展开前后对话、`context=2` 每条命中带前后语境、`window`、`offset`），或 `[[QQ:history q="关键词" who="发言人" order="oldest" n=12]]` / `[[QQ:history around=消息ID window=10]]`（仅查当前会话，不提及查库过程）',
             ),
         ),
         "example": '正例：[[QQ:history q="火锅" since="昨天" n=10]]',
@@ -381,9 +381,9 @@ _DIRECTORY_INLINE_HINTS: Dict[str, str] = {
     "meme": '发表情包 `[[QQ:meme q="情绪或梗词"]]`（一步直出，勿重复描述画面）；暗收通用梗图 `[[QQ:meme_save img=序号]]`（禁收照片/截图）',
     "poke": "回戳互动 `[[QQ:poke qq=目标QQ号]]`（克制不连戳）",
     "react": "消息贴表情 `[[QQ:react msg_id=消息ID emoji=赞]]`",
-    "reply_at": "@群友 `[[QQ:at qq=目标QQ号]]`、引用 `[[QQ:reply msg_id=消息ID]]`、撤回自己 `[[QQ:recall target=last]]`",
-    "history": '低频翻查较早原话：调 `call_mcp_tool(ServerName="hakimi_ro", ToolName="qq_lookup", Arguments={"kind":"history","query":"关键词"})` 或 `<lookup>[[QQ:history q="关键词"]]</lookup>`',
-    "wiki": '低频查阅人物/老梗详情：调 `call_mcp_tool(ServerName="hakimi_ro", ToolName="qq_lookup", Arguments={"kind":"memory","query":"关键词"})` 或 `<lookup>[[QQ:wiki q="关键词"]]</lookup>`',
+    "reply_at": "@群友 `[[QQ:at qq=目标QQ号]]`、引用 `[[QQ:reply msg_id=消息ID]]`（眼前或翻到的旧消息、#编号原话都能引）、撤回自己 `[[QQ:recall target=last]]`",
+    "history": '低频翻查较早原话：调 qq_lookup，参数 `{"kind":"history","query":"短词"}`——工具列表里有 `mcp_hakimi_ro_qq_lookup` 就直接调它，没有就用 `call_mcp_tool(ServerName="hakimi_ro", ToolName="qq_lookup", Arguments={…})`（勿读schema；可用 `who="self"/昵称`、`order="oldest"` 查最初/最早、`around="消息ID"` 展开前后对话、`context=2` 带命中前后语境、`window`、`offset`）或 `<lookup>[[QQ:history q="关键词"]]</lookup>`',
+    "wiki": '低频查阅人物/老梗详情：调 qq_lookup，参数 `{"kind":"memory","query":"关键词"}`（工具名同上，勿读schema）或 `<lookup>[[QQ:wiki q="关键词"]]</lookup>`',
     "image": "跟图 `[[QQ:sticker msg_id=消息ID]]` 或发可靠公网图 `[[QQ:image url=https://...]]`",
     "admin_mod": "管理员专用（撤回他人、禁言、踢人、改名片、设精华、入群审批、@全体；系统按需加载）",
 }

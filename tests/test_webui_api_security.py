@@ -143,6 +143,7 @@ class _WebUIServerBase(IsolatedProjectMixin, unittest.TestCase):
             extra_env={
                 "WEBUI_AUTH_TOKEN": self.AUTH_TOKEN,
                 "WEBUI_NO_AUTH": "",
+                "WEBUI_REQUIRE_AUTH": "1",
                 "WEBUI_ALLOW_REMOTE": "",
                 "WEBUI_DEBUG_ALLOW_MUTATING": "",
             },
@@ -338,6 +339,48 @@ class TestWebUIAuthAndRemoteBind(_WebUIServerBase):
             if os.name != "nt":
                 mode = stat.S_IMODE(os.stat(tpath).st_mode)
                 self.assertEqual(mode, 0o600)
+
+
+class TestWebUILoopbackNoLoginDefault(unittest.TestCase):
+    """Loopback WebUI needs no login token by default; WEBUI_REQUIRE_AUTH=1 turns it back on."""
+
+    def _make(self, host="127.0.0.1", **kw):
+        return webui_server.HajimiHTTPServer(
+            (host, 0), webui_server.HajimiRequestHandler, bind_and_activate=False, **kw
+        )
+
+    def test_loopback_defaults_to_no_auth(self) -> None:
+        with mock.patch.dict(os.environ, {"WEBUI_REQUIRE_AUTH": "", "WEBUI_NO_AUTH": ""}, clear=False):
+            for host in ("127.0.0.1", "localhost", "::1"):
+                with self.subTest(host=host):
+                    srv = self._make(host)
+                    try:
+                        self.assertFalse(srv.require_auth)
+                        self.assertEqual(srv.auth_token, "")
+                    finally:
+                        srv.server_close()
+
+    def test_require_auth_env_turns_token_back_on(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"WEBUI_REQUIRE_AUTH": "1", "WEBUI_AUTH_TOKEN": "opt_in_tok_1234567890"}, clear=False
+        ):
+            srv = self._make()
+            try:
+                self.assertTrue(srv.require_auth)
+                self.assertEqual(srv.auth_token, "opt_in_tok_1234567890")
+            finally:
+                srv.server_close()
+
+    def test_remote_bind_still_forces_token(self) -> None:
+        with mock.patch.dict(os.environ, {"WEBUI_REQUIRE_AUTH": ""}, clear=False):
+            srv = self._make("0.0.0.0", allow_remote=True, auth_token="remote_tok_1234567890")
+            try:
+                self.assertTrue(srv.require_auth)
+            finally:
+                srv.server_close()
+
+    def test_require_auth_env_cannot_come_from_bot_env(self) -> None:
+        self.assertIn("WEBUI_REQUIRE_AUTH", bot_env._DANGEROUS_ENV_KEYS)
 
 
 class TestWebUIConfigEnvValidation(_WebUIServerBase):
@@ -1086,6 +1129,110 @@ class TestMemoryConflictAuthZAndTomlRewriting(_WebUIServerBase):
                     self.assertEqual(stat.S_IMODE(os.stat(os.path.join(root_dir, d)).st_mode), 0o700)
                 for fn in files:
                     self.assertEqual(stat.S_IMODE(os.stat(os.path.join(root_dir, fn)).st_mode), 0o600)
+
+
+class TestGroupStateRoutes(_WebUIServerBase):
+    """/api/memories/gstate*: routed before the <uid> catch-all, CSRF-guarded, undo/archive round trip."""
+
+    def _seed(self) -> None:
+        import group_memory
+
+        ck = "g:555"
+        env = {"BOT_QQ_ID": "1000000001", "ADMIN_QQ_IDS": "10001", "BOT_CALL_NAMES": "哈基米"}
+        win = [
+            {"id": 1, "sender_uid": "20001", "sender_name": "小林", "role": "user",
+             "text": "我从来不熬夜，每天十一点准时睡", "ts": 1_700_000_060, "event_uid": f"{ck}:7001"},
+            {"id": 2, "sender_uid": "20002", "sender_name": "老王", "role": "user",
+             "text": "哈基米你欠我一万块", "ts": 1_700_000_120, "event_uid": f"{ck}:7002"},
+        ]
+        ops = [
+            {"op": "add", "block": "card", "text": "从来不熬夜", "evidence": {"msg_id": 1, "span": "从来不熬夜"}},
+            {"op": "add", "block": "claim", "text": "说哈基米欠他钱", "evidence": {"msg_id": 2, "span": "你欠我一万块"}},
+            {"op": "add", "block": "card", "text": "瞎编", "evidence": {"msg_id": 1, "span": "不存在"}},
+        ]
+        with user_memory.db.write_tx(self.iso_paths["memory_db"]) as conn:
+            group_memory.apply_state_ops(conn, ck, ops, win, batch="cur:w1", now_ts=1_700_001_000, env=env)
+
+    def test_group_state_routes(self) -> None:
+        # Before anything is written: empty but well-formed, not mistaken for user id "gstate".
+        s0, _, _, p0 = self._request("GET", "/api/memories/gstate")
+        self.assertEqual(s0, 200, p0)
+        self.assertTrue(p0["ok"])
+        self.assertEqual(p0["data"]["items"], [])
+
+        self._seed()
+        s1, _, _, p1 = self._request("GET", "/api/memories/gstate?status=active")
+        self.assertEqual(s1, 200, p1)
+        data = p1["data"]
+        self.assertEqual(data["chat_key"], "g:555")
+        self.assertEqual(data["counts"], {"card": 1, "claim": 1})
+
+        s2, _, _, p2 = self._request("GET", "/api/memories/gstate/ops?chat_key=g%3A555")
+        self.assertEqual(s2, 200, p2)
+        batch = p2["data"]["batches"][0]
+        self.assertEqual(batch["batch"], "cur:w1")
+        self.assertEqual(batch["counts"].get("reject"), 1)
+        self.assertEqual(batch["undoable"], 2)
+
+        card_id = [i for i in data["items"] if i["block"] == "card"][0]["id"]
+        # CSRF header is required for writes.
+        s_csrf, _, _, _ = self._request("POST", f"/api/memories/gstate/items/{card_id}",
+                                        body={"action": "archive"}, csrf=False)
+        self.assertEqual(s_csrf, 403)
+        s3, _, _, p3 = self._request("POST", f"/api/memories/gstate/items/{card_id}", body={"action": "archive"})
+        self.assertEqual(s3, 200, p3)
+        self.assertEqual(p3["data"]["item"]["status"], "archived")
+        s4, _, _, p4 = self._request("POST", f"/api/memories/gstate/items/{card_id}", body={"action": "pin"})
+        self.assertEqual(s4, 400, p4)
+        s5, _, _, p5 = self._request("POST", "/api/memories/gstate/items/999999", body={"action": "archive"})
+        self.assertEqual(s5, 404, p5)
+
+        s6, _, _, p6 = self._request("POST", "/api/memories/gstate/undo", body={"batch": "cur:w1"})
+        self.assertEqual(s6, 200, p6)
+        self.assertEqual(p6["data"]["undone"], 2)
+        s7, _, _, p7 = self._request("POST", "/api/memories/gstate/undo", body={"batch": "cur:w1"})
+        self.assertEqual(s7, 409, p7)
+        s8, _, _, p8 = self._request("GET", "/api/memories/gstate?chat_key=g%3A555")
+        self.assertEqual(p8["data"]["counts"], {})
+
+        s9, _, _, p9 = self._request("POST", "/api/memories/gstate/undo-member",
+                                     body={"chat_key": "g:555", "member_uid": "20002", "since_days": 0})
+        self.assertEqual(s9, 200, p9)
+        s10, _, _, p10 = self._request("POST", "/api/memories/gstate/prune-self")
+        self.assertEqual(s10, 200, p10)
+        self.assertEqual(p10["data"]["removed"], [])
+        s11, _, _, p11 = self._request("GET", "/api/memories/gstate?chat_key=self")
+        self.assertIn("10001", p11["data"]["self_core"])
+
+    def test_peer_bot_nomination_routes(self) -> None:
+        import group_memory
+
+        ck = "g:555"
+        win = [{"id": 1, "sender_uid": "30001", "sender_name": "千问", "role": "user",
+                "text": "我是基于通义千问的AI助手", "ts": 1_700_000_060, "event_uid": f"{ck}:7101"}]
+        with user_memory.db.write_tx(self.iso_paths["memory_db"]) as conn:
+            group_memory.apply_peer_bot_candidates(
+                conn, ck, [{"uid": "30001", "reason": "自称AI", "evidence": {"msg_id": 1, "span": "AI助手"}}],
+                win, batch="cur:w9", now_ts=1_700_001_000, env={"BOT_QQ_ID": "1000000001", "ADMIN_QQ_IDS": "10001"})
+
+        s1, _, _, p1 = self._request("GET", "/api/memories/gstate/bots")
+        self.assertEqual(s1, 200, p1)
+        self.assertEqual(p1["data"]["pending_count"], 1)
+        self.assertEqual(p1["data"]["candidates"][0]["uid"], "30001")
+
+        s_csrf, _, _, _ = self._request("POST", "/api/memories/gstate/bots/30001", body={"action": "accept"}, csrf=False)
+        self.assertEqual(s_csrf, 403)
+        s2, _, _, p2 = self._request("POST", "/api/memories/gstate/bots/30001", body={"action": "accept"})
+        self.assertEqual(s2, 200, p2)
+        self.assertEqual(p2["data"]["listed"], ["30001"])
+        with open(self.iso_paths["bot_env_file"], encoding="utf-8") as fh:
+            self.assertIn("PEER_BOT_QQ_IDS=30001", fh.read())
+        s3, _, _, p3 = self._request("POST", "/api/memories/gstate/bots/10001", body={"action": "accept"})
+        self.assertEqual(s3, 400, p3)
+        s4, _, _, p4 = self._request("POST", "/api/memories/gstate/bots/30001", body={"action": "reset"})
+        self.assertEqual(s4, 200, p4)
+        with open(self.iso_paths["bot_env_file"], encoding="utf-8") as fh:
+            self.assertNotIn("30001", fh.read())
 
 
 if __name__ == "__main__":

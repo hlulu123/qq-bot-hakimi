@@ -19,6 +19,7 @@ import json
 import math
 import operator
 import os
+import re
 import socket
 import struct
 import threading
@@ -34,9 +35,14 @@ ENV_EMBED_MODEL = "MEMORY_EMBED_MODEL"
 ENV_EMBED_API_KEY = "MEMORY_EMBED_API_KEY"
 ENV_EMBED_MIGRATION_BACKFILL_LIMIT = "MEMORY_EMBED_MIGRATION_BACKFILL_LIMIT"
 ENV_EMBED_MAX_INPUT_CHARS = "MEMORY_EMBED_MAX_INPUT_CHARS"
+ENV_EMBED_KEEP_ALIVE = "MEMORY_EMBED_KEEP_ALIVE"
+ENV_EMBED_QUERY_TIMEOUT = "MEMORY_EMBED_QUERY_TIMEOUT"
 
 DEFAULT_TIMEOUT = 0.8
 DEFAULT_BACKFILL_TIMEOUT = 5.0
+# Off-hot-path lookups (sticker search): long enough to sit out an Ollama cold model load (~2s)
+DEFAULT_QUERY_TIMEOUT = 3.0
+MAX_QUERY_TIMEOUT = 10.0
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_MIGRATION_BACKFILL_LIMIT = 500
 MAX_EMBED_INPUT_CHARS = 2000
@@ -710,6 +716,37 @@ def _post_json(
         return None, "network_or_server"
 
 
+def get_query_timeout() -> float:
+    """Seconds an off-hot-path lookup may wait for its query vector (0.2~10, default 3)."""
+    val = _db_module().get_env_float(ENV_EMBED_QUERY_TIMEOUT, DEFAULT_QUERY_TIMEOUT)
+    if not math.isfinite(val) or val <= 0.0:
+        return DEFAULT_QUERY_TIMEOUT
+    return min(MAX_QUERY_TIMEOUT, max(0.2, val))
+
+
+def _get_keep_alive() -> str | int | None:
+    """Ollama ``keep_alive``: a duration ("3h"), plain seconds, or -1 (never unload); None = Ollama default."""
+    raw = _db_module().get_env_str(ENV_EMBED_KEEP_ALIVE, "").lower()
+    if re.fullmatch(r"-1|\d{1,9}", raw):
+        return int(raw)
+    if re.fullmatch(r"(?:\d{1,6}(?:h|m|s))+", raw):
+        return raw
+    return None
+
+
+def _build_payload(style: str, model_name: str, value: str | list[str]) -> dict[str, Any]:
+    """Build the request body; ``keep_alive`` goes to Ollama's own API only (others may reject it)."""
+    payload: dict[str, Any] = {
+        "model": model_name,
+        ("prompt" if style == "ollama_legacy" else "input"): value,
+    }
+    if style in ("ollama_legacy", "ollama_embed"):
+        keep_alive = _get_keep_alive()
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+    return payload
+
+
 def embed_text(
     text: str,
     timeout: float = DEFAULT_TIMEOUT,
@@ -756,10 +793,7 @@ def embed_text(
     if not allowed:
         return None
 
-    if style == "ollama_legacy":
-        payload = {"model": model_name, "prompt": norm_text}
-    else:
-        payload = {"model": model_name, "input": norm_text}
+    payload = _build_payload(style, model_name, norm_text)
 
     vec: list[float] | None = None
     err_kind = "network_or_server"
@@ -867,7 +901,7 @@ def embed_texts(
         if not allowed:
             break
 
-        payload = {"model": model_name, "input": chunk}
+        payload = _build_payload(style, model_name, chunk)
         data = None
         err_kind = "network_or_server"
         try:

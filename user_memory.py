@@ -334,6 +334,7 @@ def build_prompt_memory_blocks(
     enabled_plugins: Mapping[str, Any] | None = None,
     plugin_settings: Mapping[str, Any] | None = None,
     batch_senders=None,
+    quoted_text: str = "",
 ) -> dict:
     """Assemble continuity (first turn only) + L0 hot profiles + L2 hybrid recall.
 
@@ -450,6 +451,8 @@ def build_prompt_memory_blocks(
                 rec_kwargs["recent_context"] = str(recent_context)
             if batch_senders is not None and _fn_accepts_kw(_retrieve.build_recall_blocks, "batch_senders"):
                 rec_kwargs["batch_senders"] = batch_senders
+            if quoted_text and _fn_accepts_kw(_retrieve.build_recall_blocks, "quoted_text"):
+                rec_kwargs["quoted_text"] = str(quoted_text)
             recall = _retrieve.build_recall_blocks(**rec_kwargs)
         except Exception as exc:
             _log_err("build_recall_blocks", exc)
@@ -652,6 +655,7 @@ def query_wiki_page(
     wrap_fence: bool = True,
     enabled_plugins: Mapping[str, Any] | None = None,
     plugin_settings: Mapping[str, Any] | None = None,
+    allow_admin_cross_group: bool = False,
 ) -> dict:
     """Query active Layer-2 wiki memories strictly within ``db.allowed_scopes_for_chat``."""
     if not _is_memory_enabled() or not _plugin_enabled("memory_recall", enabled_plugins=enabled_plugins):
@@ -680,6 +684,8 @@ def query_wiki_page(
         )
         if _fn_accepts_kw(_retrieve.query_wiki_page, "wrap_fence"):
             kwargs["wrap_fence"] = bool(wrap_fence)
+        if allow_admin_cross_group and _fn_accepts_kw(_retrieve.query_wiki_page, "allow_admin_cross_group"):
+            kwargs["allow_admin_cross_group"] = True
         res = _retrieve.query_wiki_page(query, **kwargs)
         if isinstance(res, dict):
             has_untrusted = bool(res.get("has_untrusted_group_data", False))

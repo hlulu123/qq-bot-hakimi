@@ -427,7 +427,7 @@ class TestFix3SelectiveReloadCoreAllowlist(IsolatedProjectMixin, unittest.TestCa
     def setUp(self) -> None:
         self.iso_paths = self.start_project_isolation(
             stub_services=True,
-            extra_env={"WEBUI_AUTH_TOKEN": self.AUTH_TOKEN, "WEBUI_NO_AUTH": ""},
+            extra_env={"WEBUI_AUTH_TOKEN": self.AUTH_TOKEN, "WEBUI_NO_AUTH": "", "WEBUI_REQUIRE_AUTH": "1"},
         )
         self.rt_db = os.path.join(self.iso_paths["data_dir"], "runtime.db")
         runtime_db.init_db(self.rt_db)
@@ -551,7 +551,7 @@ class TestFix4WebUINativeFirstClassSupport(IsolatedProjectMixin, unittest.TestCa
     def setUp(self) -> None:
         self.iso_paths = self.start_project_isolation(
             stub_services=True,
-            extra_env={"WEBUI_AUTH_TOKEN": self.AUTH_TOKEN, "WEBUI_NO_AUTH": ""},
+            extra_env={"WEBUI_AUTH_TOKEN": self.AUTH_TOKEN, "WEBUI_NO_AUTH": "", "WEBUI_REQUIRE_AUTH": "1"},
         )
         self.rt_db = os.path.join(self.iso_paths["data_dir"], "runtime.db")
         self.mem_db = self.iso_paths["memory_db"]

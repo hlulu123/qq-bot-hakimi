@@ -55,6 +55,8 @@ from hakimi.store import sessions as _store_sess
 from hakimi.store import tokens as _store_tokens
 from memory_engine import db as _mem_db
 from memory_engine import ingest as _mem_ingest
+import call_detect as _call
+import group_memory as _gm
 import user_memory as _user_memory
 
 try:
@@ -77,12 +79,33 @@ ROLLOVER_TURN_THRESHOLD = 30
 MAX_CONTROL_API_CONCURRENT = 16
 MAX_MCP_CONCURRENT = 32
 MAX_MCP_BODY_BYTES = 32 * 1024
-MAX_MCP_CALLS_PER_TURN = 3
+MAX_MCP_CALLS_PER_TURN = 5
+MAX_MCP_ZERO_HIT_REFUNDS = 2
+MAX_MCP_DUP_SKIPS = 5
 MAX_VOICE_API_BODY_BYTES = 24 * 1024 * 1024
+
+
+def _effective_mcp_max_calls() -> int:
+    """Resolve per-turn read-only MCP qq_lookup call cap (hot-reloadable via BOT_MCP_MAX_CALLS_PER_TURN)."""
+    env_snap = _env.snapshot_env()
+    raw = str(env_snap.get("BOT_MCP_MAX_CALLS_PER_TURN") or "").strip()
+    if raw:
+        return _env.safe_int(raw, MAX_MCP_CALLS_PER_TURN, min_val=1, max_val=12)
+    return max(1, min(12, int(MAX_MCP_CALLS_PER_TURN)))
+
+
+def _chat_history_recall(chat_key: str, message_id: str, ts: int, db_path: Optional[str]) -> None:
+    try:
+        import chat_history as _ch
+
+        _ch.mark_message_recalled(chat_key, message_id, ts=ts, db_path=db_path)
+    except Exception:
+        pass
+
 
 _MCP_QQ_LOOKUP_TOOL_SPEC: Dict[str, Any] = {
     "name": _acp_sandbox.MCP_RO_TOOL_NAME,
-    "description": "只读按需深查当前会话的长期记忆档案(memory)、较早原始聊天记录(history)、表情包(sticker)或技能详细语法(skill)。日常闲聊严禁调用。",
+    "description": "只读按需深查当前会话的长期记忆档案(memory)、较早原始聊天记录(history，可按 who+query 搜原话并用 context 带出前后语境，结果含真实消息ID可直接引用)、表情包(sticker)或技能详细语法(skill)。日常闲聊严禁调用。",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -91,10 +114,36 @@ _MCP_QQ_LOOKUP_TOOL_SPEC: Dict[str, Any] = {
                 "enum": ["memory", "history", "sticker", "skill"],
                 "description": "查询类别：memory(长期记忆/跨群动态)、history(本会话较早原始聊天记录)、sticker(表情包)、skill(技能详细语法)",
             },
-            "query": {"type": "string", "description": "搜索关键词或问题"},
-            "who": {"type": "string", "description": "可选：按发言人昵称或QQ号过滤"},
-            "around": {"type": "string", "description": "可选：查看指定消息ID前后的上下文"},
+            "query": {
+                "type": "string",
+                "description": "搜索关键词或问题；用原话里可能出现的短词（如 第一题、洗车），不要用概括性的说法（如 三个问题）；人名放 who，不要混进 query",
+            },
+            "who": {
+                "type": "string",
+                "description": "可选：按发言人昵称或QQ号过滤；查你自己说过的话一律填 self，不要填名字",
+            },
+            "order": {
+                "type": "string",
+                "enum": ["relevance", "oldest", "newest"],
+                "description": "可选：kind=history 搜索排序（relevance=默认按关键词稀有度，oldest=最早优先，newest=最新优先）；问'最初 / 第一次 / 当时'用 oldest",
+            },
+            "around": {
+                "type": "string",
+                "description": "可选：查看指定消息ID前后的上下文；搜到线索后，用 around 取那条消息前后的完整对话",
+            },
+            "context": {
+                "type": "integer",
+                "description": "可选：kind=history 搜索时每条命中同时带出前后 N 条语境（0..5）；命中≤3条时系统会自动带少量语境",
+            },
             "msg_id": {"type": "string", "description": "可选：查看指定消息ID详情（等同 around）"},
+            "window": {
+                "type": "integer",
+                "description": "可选：kind=history 传 around 时前后各取的消息条数（1..20，默认8）",
+            },
+            "offset": {
+                "type": "integer",
+                "description": "可选：kind=history 翻页偏移量（配合上次提示的 offset=N 续翻）",
+            },
             "before_id": {"type": "string", "description": "可选：翻查某消息ID之前的较早记录"},
             "since": {"type": "string", "description": "可选：时间范围（如 昨天、2小时前）"},
             "start": {"type": "string", "description": "可选：起始时间（YYYY-MM-DD HH:MM 或时间戳）"},
@@ -582,6 +631,23 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                             },
                         )
 
+                    raw_args = params.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            raw_args = json.loads(raw_args) if raw_args.strip() else {}
+                        except Exception:
+                            raw_args = {}
+                    if not isinstance(raw_args, dict):
+                        raw_args = {}
+
+                    tctx_ref: Optional[Dict[str, Any]] = None
+                    initial_seen: Set[str] = set()
+                    seen_copy: Set[str] = set()
+                    loaded_copy: Set[str] = set()
+                    req_kind = ""
+                    req_fp = ""
+                    short_circuit_dup = False
+                    max_mcp_calls = _effective_mcp_max_calls()
                     with daemon._mcp_lock:
                         tctx = daemon._active_mcp_turns.get(conv_sid)
                         if not isinstance(tctx, dict) or (
@@ -589,10 +655,14 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                         ):
                             tctx_snap = None
                         else:
+                            tctx_ref = tctx
                             allow_mcp = bool(tctx.get("allow_mcp_lookup", False))
                             used_calls = int(tctx.get("calls", 0))
-                            if allow_mcp and used_calls < MAX_MCP_CALLS_PER_TURN:
-                                tctx["calls"] = used_calls + 1
+                            cur_seen = tctx.setdefault("seen_queries", set())
+                            cur_inflight = tctx.setdefault("inflight_queries", set())
+                            initial_seen = set(cur_seen)
+                            seen_copy = set(initial_seen)
+                            loaded_copy = set(tctx.setdefault("loaded_skills", set()))
                             tctx_snap = {
                                 "allow_mcp_lookup": allow_mcp,
                                 "used_calls": used_calls,
@@ -609,6 +679,22 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                                 "enabled_plugins": dict(tctx.get("enabled_plugins") or {}),
                                 "plugin_settings": dict(tctx.get("plugin_settings") or {}),
                             }
+                            if allow_mcp and used_calls < max_mcp_calls:
+                                req_kind, req_fp = _qq_lookup.compute_mcp_lookup_fingerprint(
+                                    raw_args,
+                                    allow_images=bool(tctx_snap.get("allow_mcp_images", False)),
+                                )
+                                if req_fp and (req_fp in cur_seen or req_fp in cur_inflight):
+                                    short_circuit_dup = True
+                                    dup_skips = int(tctx.get("dup_skips", 0))
+                                    if dup_skips < MAX_MCP_DUP_SKIPS:
+                                        tctx["dup_skips"] = dup_skips + 1
+                                    else:
+                                        tctx["calls"] = used_calls + 1
+                                else:
+                                    tctx["calls"] = used_calls + 1
+                                    if req_fp:
+                                        cur_inflight.add(req_fp)
 
                     if tctx_snap is None:
                         return self._send_json(
@@ -636,7 +722,7 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                                 },
                             },
                         )
-                    if tctx_snap["used_calls"] >= MAX_MCP_CALLS_PER_TURN:
+                    if tctx_snap["used_calls"] >= max_mcp_calls:
                         return self._send_json(
                             200,
                             {
@@ -646,7 +732,7 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                                     "content": [
                                         {
                                             "type": "text",
-                                            "text": "本轮 qq_lookup 查询次数已达上限（3次），请直接基于已有上下文作答。",
+                                            "text": f"本轮 qq_lookup 查询次数已达上限（{max_mcp_calls}次），请直接基于已有上下文作答。",
                                         }
                                     ],
                                     "isError": True,
@@ -654,14 +740,24 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                             },
                         )
 
-                    raw_args = params.get("arguments")
-                    if isinstance(raw_args, str):
-                        try:
-                            raw_args = json.loads(raw_args) if raw_args.strip() else {}
-                        except Exception:
-                            raw_args = {}
-                    if not isinstance(raw_args, dict):
-                        raw_args = {}
+                    safe_kind = str(req_kind or raw_args.get("kind") or "").replace("\r", " ").replace("\n", " ").strip()[:24]
+                    if short_circuit_dup:
+                        dup_res = _qq_lookup.format_mcp_duplicate_response(req_kind)
+                        _log(
+                            f"mcp qq_lookup chat={tctx_snap['chat_key']} kind={safe_kind} "
+                            f"matched=0 dup=True refunded=False elapsed_ms=0.0"
+                        )
+                        return self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "content": [{"type": "text", "text": str(dup_res.get("text") or "")}],
+                                    "isError": False,
+                                },
+                            },
+                        )
 
                     # Execute scoped SQLite/sticker lookup OUTSIDE _mcp_lock so sibling chats never block!
                     mcp_lk_kw: Dict[str, Any] = dict(
@@ -683,6 +779,10 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                     try:
                         lk_params = inspect.signature(_qq_lookup.execute_mcp_qq_lookup).parameters
                         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in lk_params.values())
+                        if has_var_kw or "seen_queries" in lk_params:
+                            mcp_lk_kw["seen_queries"] = seen_copy
+                        if has_var_kw or "loaded_skills" in lk_params:
+                            mcp_lk_kw["loaded_skills"] = loaded_copy
                         if has_var_kw or "allow_images" in lk_params:
                             mcp_lk_kw["allow_images"] = bool(tctx_snap.get("allow_mcp_images", False))
                         if has_var_kw or "napcat_http" in lk_params:
@@ -693,7 +793,51 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                             mcp_lk_kw["event_loop"] = daemon.loop
                     except (TypeError, ValueError):
                         pass
-                    res = _qq_lookup.execute_mcp_qq_lookup(raw_args, **mcp_lk_kw)
+                    t_mcp_call = time.perf_counter()
+                    try:
+                        res = _qq_lookup.execute_mcp_qq_lookup(raw_args, **mcp_lk_kw)
+                    except Exception:
+                        with daemon._mcp_lock:
+                            cur_tctx = daemon._active_mcp_turns.get(conv_sid)
+                            if cur_tctx is tctx_ref:
+                                if req_fp:
+                                    cur_tctx.setdefault("inflight_queries", set()).discard(req_fp)
+                                cur_tctx["calls"] = max(0, int(cur_tctx.get("calls", 0)) - 1)
+                        raise
+                    mcp_elapsed_ms = (time.perf_counter() - t_mcp_call) * 1000.0
+                    is_dup_call = bool(res.get("duplicate"))
+                    matched_cnt = res.get("matched_count")
+                    refunded = False
+                    with daemon._mcp_lock:
+                        cur_tctx = daemon._active_mcp_turns.get(conv_sid)
+                        if cur_tctx is tctx_ref:
+                            if req_fp:
+                                cur_tctx.setdefault("inflight_queries", set()).discard(req_fp)
+                            cur_seen = cur_tctx.setdefault("seen_queries", set())
+                            cur_loaded = cur_tctx.setdefault("loaded_skills", set())
+                            if is_dup_call:
+                                dup_skips = int(cur_tctx.get("dup_skips", 0))
+                                if dup_skips < MAX_MCP_DUP_SKIPS:
+                                    cur_tctx["calls"] = max(0, int(cur_tctx.get("calls", 0)) - 1)
+                                    cur_tctx["dup_skips"] = dup_skips + 1
+                            else:
+                                cur_seen.update(seen_copy - initial_seen)
+                                cur_loaded.update(loaded_copy)
+                                if (
+                                    not res.get("is_error")
+                                    and not res.get("no_refund")
+                                    and matched_cnt is not None
+                                    and int(matched_cnt) == 0
+                                ):
+                                    refunds = int(cur_tctx.get("refunds", 0))
+                                    if refunds < MAX_MCP_ZERO_HIT_REFUNDS:
+                                        cur_tctx["calls"] = max(0, int(cur_tctx.get("calls", 0)) - 1)
+                                        cur_tctx["refunds"] = refunds + 1
+                                        refunded = True
+                    _log(
+                        f"mcp qq_lookup chat={tctx_snap['chat_key']} kind={safe_kind} "
+                        f"matched={matched_cnt} dup={is_dup_call} refunded={refunded} elapsed_ms={mcp_elapsed_ms:.1f}"
+                    )
                     mcp_images = [
                         blk
                         for blk in (res.get("images") or ())
@@ -874,6 +1018,8 @@ class HakimiCoreDaemon:
         self.plugin_host = _plugin_host.PluginHostClient(project_dir=self.project_dir)
         self._mcp_sem = threading.BoundedSemaphore(MAX_MCP_CONCURRENT)
         self._mcp_lock = threading.Lock()
+        # group_id -> timestamps of ambient turns that actually looked something up (hourly cap)
+        self._ambient_lookup_log: Dict[str, List[float]] = {}
         self._mcp_discovery_token = secrets.token_urlsafe(24)
         self._slot_mcp_tokens: Dict[str, str] = {}
         self._slot_id_to_token: Dict[str, str] = {}
@@ -1084,6 +1230,31 @@ class HakimiCoreDaemon:
         if h in ("::", "::1", "[::]", "[::1]"):
             return "[::1]"
         return h
+
+    def _ambient_lookup_allowed(self, group_id: str, env: Optional[Dict[str, str]] = None) -> bool:
+        """Ambient (闲聊) turns may look things up too; AMBIENT_LOOKUP_MAX_PER_HOUR per group, 0 = no limit."""
+        src = env if isinstance(env, dict) else self._get_env()
+        if not _env.coerce_bool(src.get("AMBIENT_LOOKUP_ENABLED", "1"), True):
+            return False
+        try:
+            cap = int(str(src.get("AMBIENT_LOOKUP_MAX_PER_HOUR", "0") or "0").strip())
+        except ValueError:
+            cap = 0
+        if cap <= 0:
+            return True
+        now = time.time()
+        log = getattr(self, "_ambient_lookup_log", None)
+        if log is None:
+            log = self._ambient_lookup_log = {}
+        recent = [t for t in log.get(str(group_id), []) if now - t < 3600.0]
+        log[str(group_id)] = recent
+        return len(recent) < cap
+
+    def _note_ambient_lookup(self, group_id: str) -> None:
+        log = getattr(self, "_ambient_lookup_log", None)
+        if log is None:
+            log = self._ambient_lookup_log = {}
+        log.setdefault(str(group_id), []).append(time.time())
 
     def _is_mcp_pull_enabled(self, env: Optional[Dict[str, str]] = None) -> bool:
         if not self.enable_control_api or self._http_server is None or self.api_port <= 0:
@@ -1583,6 +1754,10 @@ class HakimiCoreDaemon:
                 except Exception:
                     pass
                 try:
+                    await self._maybe_weekly_self_prune()
+                except Exception as exc:
+                    _log(f"self memory prune error: {_san.sanitize_error_text(exc)}")
+                try:
                     await self.acp_pool.evict_idle()
                 except Exception:
                     pass
@@ -1591,6 +1766,74 @@ class HakimiCoreDaemon:
                 await asyncio.wait_for(self._stop_ev.wait(), timeout=5.0)
             except asyncio.TimeoutError:
                 continue
+
+    def _owner_qq(self, env: Optional[Dict[str, str]] = None) -> str:
+        src = env if isinstance(env, dict) else self._get_env()
+        own = "".join(ch for ch in str(src.get("BOT_OWNER_QQ") or "") if ch.isdigit())
+        if own:
+            return own
+        admins = _env.split_csv(src.get("ADMIN_QQ_IDS", ""))
+        return admins[0] if admins else ""
+
+    async def _maybe_weekly_self_prune(self, *, force: bool = False) -> Optional[Dict[str, Any]]:
+        """Once a week between 03:00 and 06:00: prune the bot's own notes, DM the owner what changed."""
+        env = self._get_env()
+        if not force:
+            if not _env.coerce_bool(env.get("SELF_MEMORY_WEEKLY_PRUNE", "1"), True):
+                return None
+            if not (3 <= time.localtime().tm_hour < 6):
+                return None
+        now = int(time.time())
+
+        def _run() -> Optional[Dict[str, Any]]:
+            with _mem_db.write_tx(self.mem_db_path) as conn:
+                _gm.ensure_schema(conn)
+                last = int(str(_mem_db.get_meta(conn, "self_prune_last_ts", "0") or "0") or 0)
+                if (not force) and now - last < int(6.5 * 86400):
+                    return None
+                _mem_db.set_meta(conn, "self_prune_last_ts", str(now), updated_at=now)
+                if not _gm.load_self_notes(conn):
+                    return None
+                return _gm.prune_self(conn, now_ts=now)
+
+        rep = await asyncio.to_thread(_run)
+        owner = self._owner_qq(env)
+        if rep and rep.get("removed") and owner:
+            await asyncio.to_thread(
+                self.actions.send_filtered_message,
+                message=_gm.prune_report_text(rep),
+                chat_key=f"dm:{owner}",
+                is_group=False,
+                group_id="",
+                user_id=owner,
+                actor_role="admin",
+                is_global_admin=True,
+            )
+        return rep
+
+    async def _self_memory_command(self, args: List[str]) -> str:
+        """/self — show the bot's own memory; /self undo — undo the last prune or curator batch;
+        /self prune — prune now (the owner gets the same report)."""
+        sub = (args[0].lower() if args else "")
+        if sub == "prune":
+            rep = await self._maybe_weekly_self_prune(force=True)
+            return _gm.prune_report_text(rep) if rep else "自我记忆还是空的，没有可修剪的。"
+
+        def _run() -> str:
+            with _mem_db.write_tx(self.mem_db_path) as conn:
+                _gm.ensure_schema(conn)
+                if sub == "undo":
+                    batch = _gm.last_batch(conn, _gm.SELF_KEY)
+                    if not batch:
+                        return "自我记忆没有可以退回的改动。"
+                    n = _gm.undo_batch(conn, batch, actor="owner")
+                    return f"已退回上一版（{batch.split(':', 1)[0]}，撤销 {n} 处改动）。"
+                notes = _gm.load_self_notes(conn)
+            core = _gm.self_core_text(self.bot_qq_id, self._get_env())
+            body = _gm.render_self_notes(notes, cap=1200) or "（还没有）"
+            return f"只读部分：\n{core}\n可追加部分（{len(notes)} 条）：\n{body}\n/self undo 退回上一版，/self prune 立即修剪。"
+
+        return await asyncio.to_thread(_run)
 
     async def reload_config(self) -> Dict[str, Any]:
         self._invalidate_env_cache()
@@ -2003,8 +2246,10 @@ class HakimiCoreDaemon:
         cmd = parts[0].lower()
         args = parts[1:]
 
-        if cmd not in ("/compact", "/compress", "/new", "/reset", "/status", "/model", "/stop"):
+        if cmd not in ("/compact", "/compress", "/new", "/reset", "/status", "/model", "/stop", "/self"):
             return False
+        if cmd == "/self" and (is_group or user_id != self._owner_qq()):
+            return False  # the bot's own memory is managed by the owner, in a private chat
 
         async def _reply(txt: str) -> None:
             await asyncio.to_thread(
@@ -2017,6 +2262,10 @@ class HakimiCoreDaemon:
                 actor_role="admin",
                 is_global_admin=True,
             )
+
+        if cmd == "/self":
+            await _reply(await self._self_memory_command(args))
+            return True
 
         if cmd == "/stop":
             cancelled = self.coordinator.cancel_active_turn(chat_key)
@@ -2412,8 +2661,11 @@ class HakimiCoreDaemon:
         msg_seq = self._safe_event_int(event.get("message_seq"), 0)
         rendered_text = texts["rendered_text"]
         mem_text = texts["memory_text"]
+        # Other bots' lines stay in the chat record (labelled 〔机器人〕) but are never memory evidence.
+        is_peer_bot = bool(is_group and user_id in _call.peer_bot_ids(env))
         want_mem_write = bool(
             mem_text
+            and not is_peer_bot
             and not texts["is_bare_at"]
             and _env.coerce_bool(env.get("USER_MEMORY_ENABLED", "1"), True)
             and _plugins.is_enabled("memory_extraction")
@@ -2471,7 +2723,7 @@ class HakimiCoreDaemon:
         # 3. Handle the 5 admin commands (archive to runtime.db only; never pollute memory raw_messages)
         if is_global_admin and plain.startswith("/"):
             cmd_head = plain.strip().split()[0].lower()
-            if cmd_head in ("/compact", "/compress", "/new", "/reset", "/status", "/model", "/stop"):
+            if cmd_head in ("/compact", "/compress", "/new", "/reset", "/status", "/model", "/stop", "/self"):
                 await self._run_in_archive_pool(_archive_runtime_only_sync)
         if await self._try_handle_admin_command(
             plain=plain,
@@ -2529,6 +2781,9 @@ class HakimiCoreDaemon:
                 bot_names=bot_names,
                 soft_call_cues=soft_cues,
                 listening_cfg=lcfg,
+                peer_bot_ids=_call.peer_bot_ids(env),
+                peer_bot_names=_call.peer_bot_names(env),
+                position_only=_call.strict_enabled(env),
             )
             if action == "drop":
                 if dispatch_reason == "ambient_daily_limit":
@@ -2631,6 +2886,23 @@ class HakimiCoreDaemon:
             return
         ntype = str(event.get("notice_type") or "").strip().lower()
         sub = str(event.get("sub_type") or "").strip().lower()
+
+        if ntype in ("group_recall", "friend_recall"):
+            # A withdrawn QQ message must disappear from history lookup / search context (history_fts.hk_recalled)
+            r_mid = self._safe_scalar_id(event.get("message_id"))
+            if ntype == "group_recall":
+                r_gid = self._safe_scalar_id(event.get("group_id"))
+                r_ck = f"g:{r_gid}" if r_gid else ""
+            else:
+                r_uid = self._safe_scalar_id(event.get("user_id"))
+                r_ck = f"dm:{r_uid}" if r_uid else ""
+            if r_ck and r_mid:
+                r_ts = _onebot.sanitize_event_timestamp(event.get("time"), int(time.time()))
+                self._schedule_archive_fire_and_forget(
+                    r_ck,
+                    lambda _ck=r_ck, _mid=r_mid, _ts=r_ts: _chat_history_recall(_ck, _mid, _ts, self.runtime_db_path),
+                )
+            return
 
         if ntype == "group_increase":
             gid = self._safe_scalar_id(event.get("group_id"))
@@ -3304,9 +3576,12 @@ class HakimiCoreDaemon:
                         if p_mid:
                             exclude_msg_ids.add(p_mid)
 
-        # Bounded lookup rounds: ambient=1, soft_call/followup=2 (1 lookup + 1 final reply), direct/admin=3
+        # Bounded lookup rounds: ambient=2 while under its hourly lookup cap (else 1),
+        # soft_call/followup=2 (1 lookup + 1 final reply), direct/admin=3
+        ambient_lookup_granted = False
         if is_ambient:
-            max_rounds = 1
+            ambient_lookup_granted = bool(is_group and self._ambient_lookup_allowed(group_id, env))
+            max_rounds = 2 if ambient_lookup_granted else 1
         elif is_soft_call or is_followup:
             max_rounds = 2
         else:
@@ -3453,6 +3728,7 @@ class HakimiCoreDaemon:
         }
         has_any_usage = False
         latest_context_used = 0
+        latest_context_size = 0
         seen_queries: Set[str] = set()
         loaded_skills: Set[str] = set(prepared.loaded_skills)
         cur_blocks = blocks
@@ -3476,7 +3752,10 @@ class HakimiCoreDaemon:
             prompt_res: Any = None
             round_usage: Optional[Dict[str, Any]] = None
             err = ""
-            round_allow_mcp = bool(eff_mcp_pull and (round_idx < max_rounds) and (not is_ambient))
+            round_mcp_calls = 0
+            round_allow_mcp = bool(
+                eff_mcp_pull and (round_idx < max_rounds) and ((not is_ambient) or ambient_lookup_granted)
+            )
             if rem_timeout <= 1.0:
                 if round_idx == 1:
                     err = "turn_timeout"
@@ -3490,6 +3769,11 @@ class HakimiCoreDaemon:
                         "allow_mcp_lookup": round_allow_mcp,
                         "allow_mcp_images": allow_mcp_images,
                         "calls": 0,
+                        "refunds": 0,
+                        "dup_skips": 0,
+                        "seen_queries": set(),
+                        "inflight_queries": set(),
+                        "loaded_skills": set(),
                         "chat_key": chat_key,
                         "is_group": is_group,
                         "group_id": group_id,
@@ -3503,6 +3787,7 @@ class HakimiCoreDaemon:
                         "enabled_plugins": dict(prepared.enabled_plugins),
                         "plugin_settings": plugin_settings_snap,
                     }
+                round_mcp_calls = 0
                 try:
                     prompt_kw: Dict[str, Any] = {
                         "timeout": rem_timeout,
@@ -3520,7 +3805,9 @@ class HakimiCoreDaemon:
                     prompt_res = await acp_cli.prompt(sid, cur_blocks, **prompt_kw)
                 finally:
                     with self._mcp_lock:
-                        self._active_mcp_turns.pop(sid, None)
+                        popped_mcp = self._active_mcp_turns.pop(sid, None)
+                        if isinstance(popped_mcp, dict):
+                            round_mcp_calls = int(popped_mcp.get("calls") or 0) + int(popped_mcp.get("refunds") or 0)
                 reply_text, round_usage, err = prompt_res
                 if isinstance(round_usage, dict) and round_usage:
                     has_any_usage = True
@@ -3537,8 +3824,19 @@ class HakimiCoreDaemon:
                     r_cr = max(0, int(round_usage.get("cached_read_tokens") or 0))
                     r_tot = max(0, int(round_usage.get("total_tokens") or 0))
                     ctx_v = max(0, int(round_usage.get("context_used") or 0))
+                    ctx_sz = max(0, int(round_usage.get("context_size") or 0))
+                    if ctx_sz > 0:
+                        latest_context_size = ctx_sz
                     if ctx_v <= 0:
-                        ctx_v = (r_in + r_cr) if r_in > 0 else (r_cr or r_tot)
+                        raw_ctx_est = (r_in + r_cr) if r_in > 0 else (r_cr or r_tot)
+                        # Multi-step MCP tool turns sum cached_read_tokens across every internal LLM step;
+                        # if ACP omitted usage_update.used, guard against 2x~5x cumulative billing inflation
+                        # falsely triggering ROLLOVER_FORCE_CTX.
+                        base_ctx = latest_context_used or prev_ctx
+                        if round_mcp_calls > 0 and base_ctx > 0 and raw_ctx_est > int(base_ctx * 1.8):
+                            ctx_v = base_ctx + r_in
+                        else:
+                            ctx_v = raw_ctx_est
                     if ctx_v > 0:
                         latest_context_used = ctx_v
 
@@ -3595,6 +3893,11 @@ class HakimiCoreDaemon:
                     self._envelope_miss_streaks[chat_key] = 0
                 elif decision.kind in ("reply", "lookup") or decision.reason == "missing_envelope_ambient":
                     self._envelope_miss_streaks[chat_key] = self._envelope_miss_streaks.get(chat_key, 0) + 1
+
+            if is_ambient and ambient_lookup_granted and round_idx == 1 and (
+                decision.kind == "lookup" or round_mcp_calls > 0
+            ):
+                self._note_ambient_lookup(group_id)
 
             if decision.kind == "lookup" and round_idx < max_rounds:
                 lookup_res = await _qq_lookup.execute_lookup_bundle(
@@ -3901,6 +4204,7 @@ class HakimiCoreDaemon:
                         response_len=0 if is_turn_silent else len(clean_sent),
                         is_ambient=is_ambient,
                         context_used=latest_context_used,
+                        context_size=latest_context_size,
                         batch_size=batch_size,
                         external_key=f"core:{trace_id}",
                         db_path=self.runtime_db_path,
@@ -3927,7 +4231,7 @@ class HakimiCoreDaemon:
                         role="assistant",
                         text=clean_sent,
                         sender_uid=self.bot_qq_id or "bot",
-                        sender_name="哈基米",
+                        sender_name=_env.resolve_bot_name(env=env),
                         is_group=is_group,
                         group_id=group_id if is_group else "",
                         ts=int(time.time()),

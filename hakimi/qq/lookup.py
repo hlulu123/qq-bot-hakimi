@@ -535,6 +535,142 @@ def _inspect_matched_history_images(
     return urls, img_mids
 
 
+def _parse_mcp_lookup_args(
+    arguments: Optional[Mapping[str, Any]],
+    *,
+    allow_images: bool = False,
+) -> Dict[str, Any]:
+    """Canonicalize raw MCP `qq_lookup` arguments and derive `(kind, fp, ...)` identically for core & lookup."""
+    args: Dict[str, Any] = dict(arguments) if isinstance(arguments, Mapping) else {}
+    raw_kind = str(args.get("kind") or args.get("domain") or "").strip().lower()
+    if raw_kind in ("memory", "mem", "wiki", "memories"):
+        kind = "memory"
+    elif raw_kind in ("history", "chat", "messages", "log"):
+        kind = "history"
+    elif raw_kind in ("sticker", "meme", "stickers", "memes"):
+        kind = "sticker"
+    elif raw_kind in ("skill", "card", "skills"):
+        kind = "skill"
+    elif args.get("card_id"):
+        kind = "skill"
+    elif (
+        args.get("around")
+        or args.get("msg_id")
+        or args.get("since")
+        or args.get("before_id")
+        or args.get("start")
+        or args.get("end")
+        or args.get("hours")
+        or args.get("days")
+        or args.get("order")
+        or args.get("offset") is not None
+        or args.get("window") is not None
+        or args.get("context") is not None
+    ):
+        kind = "history"
+    else:
+        kind = "memory"
+
+    query = str(args.get("query") or args.get("q") or "").strip()[:200]
+    who = str(args.get("who") or args.get("sender") or "").strip()[:60]
+    raw_lim = args.get("limit") if args.get("limit") is not None else args.get("n")
+    if isinstance(raw_lim, bool):
+        lim_val = 0
+    else:
+        try:
+            lim_val = int(raw_lim) if raw_lim is not None else 0
+        except (TypeError, ValueError):
+            lim_val = 0
+
+    fp = ""
+    qspec: Optional[Dict[str, Any]] = None
+    want_images = False
+    target = ""
+    if kind == "skill":
+        target = str(args.get("card_id") or query or "").strip()
+        if target:
+            fp = f"mcp_skill:{target.lower()}"
+    elif kind == "memory":
+        lim = max(1, min(8, lim_val or 5))
+        fp = f"mcp_mem:{query.lower()}|{who.lower()}|{lim}"
+    elif kind == "history":
+        raw_img_arg = args.get("images")
+        if raw_img_arg is None or str(raw_img_arg).strip() == "":
+            raw_img_arg = args.get("include_images")
+        raw_want_images = str(raw_img_arg or "").strip().lower() in ("1", "true", "yes", "on")
+        want_images = bool(allow_images and raw_want_images)
+        hist_input: Dict[str, Any] = {}
+        if query:
+            hist_input["query"] = query
+        if who:
+            hist_input["sender"] = who
+        for k_src in ("around", "msg_id", "since", "before_id", "start", "end", "hours", "days"):
+            v_raw = args.get(k_src)
+            if v_raw is not None and not isinstance(v_raw, bool):
+                v_str = str(v_raw).strip()
+                if v_str:
+                    hist_input[k_src] = v_str
+        for k_opt in ("offset", "window", "context", "ctx", "order"):
+            v_raw = args.get(k_opt)
+            if v_raw is not None and not isinstance(v_raw, bool):
+                v_str = str(v_raw).strip()
+                if v_str:
+                    hist_input[k_opt] = v_str
+        if want_images:
+            hist_input["images"] = "1"
+        hist_input["limit"] = max(1, min(25, lim_val or (15 if (query or who) else 20)))
+        qspec = _chat_history.normalize_history_query(hist_input)
+        qspec["limit"] = max(1, min(25, int(qspec.get("limit") or 15)))
+        qspec["include_images"] = want_images
+        fp = f"mcp_hist:{_chat_history.query_fingerprint(qspec)}|{1 if want_images else 0}"
+    else:
+        k_lim = max(1, min(5, lim_val or 5))
+        fp = f"mcp_st:{query.lower()}|{k_lim}"
+
+    return {
+        "args": args,
+        "kind": kind,
+        "query": query,
+        "who": who,
+        "lim_val": lim_val,
+        "want_images": want_images,
+        "qspec": qspec,
+        "target": target,
+        "fp": fp,
+    }
+
+
+def compute_mcp_lookup_fingerprint(
+    arguments: Optional[Mapping[str, Any]],
+    *,
+    allow_images: bool = False,
+) -> Tuple[str, str]:
+    """Return ``(kind, canonical_fingerprint)`` for pre-lock dedup & in-flight tracking."""
+    parsed = _parse_mcp_lookup_args(arguments, allow_images=allow_images)
+    return str(parsed["kind"]), str(parsed["fp"])
+
+
+def format_mcp_duplicate_response(kind: str) -> Dict[str, Any]:
+    """Return a canonical duplicate-query response dict for the given lookup `kind`."""
+    if kind == "history":
+        txt = "<data src=history>\n（重复查询：本轮已查过完全相同的历史条件，请换关键词、加 who=self / order=oldest / offset 或直接基于已有结果作答）\n</data>"
+    elif kind == "sticker":
+        txt = "<data src=stickers>\n（重复查询：本轮已查过完全相同的表情包条件，请换关键词或直接从已有候选中选择）\n</data>"
+    elif kind == "skill":
+        txt = "（重复查询：本轮已加载过相同的技能卡，请直接参考已有语法作答）"
+    else:
+        txt = "<data src=wiki>\n（重复查询：本轮已查过完全相同的长期记忆条件，请换关键词或直接基于已有上下文作答）\n</data>"
+    return {
+        "text": txt,
+        "images": [],
+        "has_taint": False,
+        "taint_reasons": [],
+        "is_error": False,
+        "matched_count": 0,
+        "duplicate": True,
+    }
+
+
 def execute_mcp_qq_lookup(
     arguments: Optional[Mapping[str, Any]],
     *,
@@ -579,9 +715,10 @@ def execute_mcp_qq_lookup(
             "has_taint": False,
             "taint_reasons": [],
             "is_error": True,
+            "matched_count": 0,
+            "duplicate": False,
         }
 
-    args: Dict[str, Any] = dict(arguments) if isinstance(arguments, Mapping) else {}
     plugins_map: Dict[str, bool] = (
         {str(k): bool(v) for k, v in enabled_plugins.items()}
         if enabled_plugins is not None
@@ -621,41 +758,13 @@ def execute_mcp_qq_lookup(
         )
     }
 
-    raw_kind = str(args.get("kind") or args.get("domain") or "").strip().lower()
-    if raw_kind in ("memory", "mem", "wiki", "memories"):
-        kind = "memory"
-    elif raw_kind in ("history", "chat", "messages", "log"):
-        kind = "history"
-    elif raw_kind in ("sticker", "meme", "stickers", "memes"):
-        kind = "sticker"
-    elif raw_kind in ("skill", "card", "skills"):
-        kind = "skill"
-    elif args.get("card_id"):
-        kind = "skill"
-    elif (
-        args.get("around")
-        or args.get("msg_id")
-        or args.get("since")
-        or args.get("before_id")
-        or args.get("start")
-        or args.get("end")
-        or args.get("hours")
-        or args.get("days")
-    ):
-        kind = "history"
-    else:
-        kind = "memory"
-
-    query = str(args.get("query") or args.get("q") or "").strip()[:200]
-    who = str(args.get("who") or args.get("sender") or "").strip()[:60]
-    raw_lim = args.get("limit") if args.get("limit") is not None else args.get("n")
-    if isinstance(raw_lim, bool):
-        lim_val = 0
-    else:
-        try:
-            lim_val = int(raw_lim) if raw_lim is not None else 0
-        except (TypeError, ValueError):
-            lim_val = 0
+    parsed = _parse_mcp_lookup_args(arguments, allow_images=allow_images)
+    args = parsed["args"]
+    kind = parsed["kind"]
+    query = parsed["query"]
+    who = parsed["who"]
+    lim_val = parsed["lim_val"]
+    fp = parsed["fp"]
 
     taint_reasons: List[str] = []
     has_taint = False
@@ -670,7 +779,7 @@ def execute_mcp_qq_lookup(
 
     # 1. Trusted skill card lookup (permission-filtered, max 600 chars)
     if kind == "skill":
-        target = str(args.get("card_id") or query or "").strip()
+        target = parsed["target"]
         if not target:
             body = _skill_cards.render_directory(eff_allowed_caps, enabled_plugins=plugins_map)
             return {
@@ -679,12 +788,18 @@ def execute_mcp_qq_lookup(
                 "has_taint": False,
                 "taint_reasons": [],
                 "is_error": False,
+                "matched_count": 1 if body else 0,
+                "duplicate": False,
             }
+        if fp and fp in seen:
+            return format_mcp_duplicate_response("skill")
         loaded_pairs, denied_ids = _skill_cards.load_cards(
             [target],
             eff_allowed_caps,
             enabled_plugins=plugins_map,
         )
+        if fp and (loaded_pairs or not denied_ids):
+            seen.add(fp)
         out_parts: List[str] = []
         for cid, cbody in loaded_pairs:
             loaded.add(cid)
@@ -699,6 +814,9 @@ def execute_mcp_qq_lookup(
             "has_taint": False,
             "taint_reasons": [],
             "is_error": False,
+            "matched_count": len(loaded_pairs),
+            "duplicate": False,
+            "no_refund": bool(denied_ids and not loaded_pairs),
         }
 
     # 2. Scoped long-term memory & Admin DM cross-group recap lookup (max 900 chars)
@@ -710,11 +828,16 @@ def execute_mcp_qq_lookup(
                 "has_taint": False,
                 "taint_reasons": [],
                 "is_error": False,
+                "matched_count": 0,
+                "duplicate": False,
+                "no_refund": True,
             }
         lim = max(1, min(8, lim_val or 5))
-        fp = f"mcp_mem:{query.lower()}|{who.lower()}|{lim}"
+        if fp in seen:
+            return format_mcp_duplicate_response("memory")
         seen.add(fp)
         peer_list = [str(p).strip() for p in (peer_uids or ()) if str(p).strip()]
+        admin_cross = bool(is_admin_dm and is_global_admin and (not eff_is_group))
         res = _user_memory.query_wiki_page(
             query,
             is_group=eff_is_group,
@@ -727,15 +850,16 @@ def execute_mcp_qq_lookup(
             wrap_fence=False,
             enabled_plugins=plugins_map,
             plugin_settings=settings_map,
+            allow_admin_cross_group=admin_cross,
         )
         own_dm_scope = f"dm:{eff_uid}"
         if (res or {}).get("has_untrusted_group_data"):
-            _add_taint("wiki_untrusted_group_data")
+            _add_taint("admin_cross_group_memory" if admin_cross else "wiki_untrusted_group_data")
         for it in (res or {}).get("items") or ():
             if isinstance(it, dict):
                 sc = str(it.get("scope") or "").strip()
                 if sc and sc not in (own_dm_scope, "dm_private"):
-                    _add_taint("wiki_public_memory")
+                    _add_taint("admin_cross_group_memory" if admin_cross else "wiki_public_memory")
                     break
 
         body_parts: List[str] = []
@@ -744,8 +868,9 @@ def execute_mcp_qq_lookup(
         if wiki_items and wiki_body:
             body_parts.append(wiki_body)
 
-        # In Admin DM, also support cross-group recap / public-memory search (still blocking other users' private DMs!)
-        if is_admin_dm and is_global_admin and (not eff_is_group):
+        adm_matched = 0
+        # In Admin DM, also support cross-group daily briefing / fallback recall (still blocking other users' private DMs!)
+        if admin_cross:
             adm_q = (f"{who} {query}".strip() if (who and who not in query) else (query or who)).strip()
             if adm_q:
                 adm_res = _user_memory.build_prompt_memory_blocks(
@@ -766,37 +891,44 @@ def execute_mcp_qq_lookup(
                     plugin_settings=settings_map,
                 )
                 if isinstance(adm_res, dict):
+                    adm_brief = str(adm_res.get("briefing_block") or "").strip()
                     adm_blk = str(adm_res.get("memory_block") or "").strip()
-                    if adm_blk and adm_blk not in body_parts:
+                    if adm_brief and adm_brief not in body_parts:
+                        body_parts.append(adm_brief)
+                        _add_taint("admin_group_briefing")
+                    elif (not wiki_items) and adm_blk and adm_blk not in body_parts:
                         body_parts.append(adm_blk)
+                    adm_sel = list(adm_res.get("selected") or [])
+                    if adm_brief or (not wiki_items):
+                        adm_matched = len(adm_sel) or (1 if (adm_brief or adm_blk) else 0)
                     if adm_res.get("has_untrusted_group_data"):
                         _add_taint("admin_cross_group_memory")
                     for tr in adm_res.get("taint_reasons") or ():
                         trs = str(tr or "").strip()
                         if trs:
                             _add_taint(trs)
-                    for it in adm_res.get("selected") or ():
+                    for it in adm_sel:
                         if isinstance(it, dict):
                             sc = str(it.get("scope") or "").strip()
                             if sc and sc not in (own_dm_scope, "dm_private"):
                                 _add_taint("admin_cross_group_memory")
                                 break
-                    if adm_res.get("briefing_block"):
-                        _add_taint("admin_group_briefing")
 
         if not body_parts and wiki_body:
             body_parts.append(wiki_body)
         merged = "\n\n".join(p for p in body_parts if p).strip() or "（未找到相关长期记忆）"
-        safe_body = _truncate_clean(_san.neutralize_untrusted_delimiters(merged), 900)
+        safe_body = _truncate_clean(_san.neutralize_untrusted_delimiters(merged), 1100)
         return {
             "text": f"<data src=wiki>\n{safe_body}\n</data>",
             "images": [],
             "has_taint": has_taint,
             "taint_reasons": taint_reasons,
             "is_error": False,
+            "matched_count": len(wiki_items) + adm_matched,
+            "duplicate": False,
         }
 
-    # 3. Hard-bound current-chat SQLite history lookup (max 1100 chars, optional Section 4.5 images)
+    # 3. Hard-bound current-chat SQLite history lookup (CHAT_HISTORY_MCP_MAX_CHARS, default 1600; optional images)
     if kind == "history":
         history_plugin_on = _plugin_flag(plugins_map, "history_lookup", "chat_history_lookup", default=True)
         history_perm_ok = (
@@ -818,39 +950,18 @@ def execute_mcp_qq_lookup(
                 "has_taint": False,
                 "taint_reasons": [],
                 "is_error": False,
+                "matched_count": 0,
+                "duplicate": False,
+                "no_refund": True,
             }
-        raw_img_arg = args.get("images")
-        if raw_img_arg is None or str(raw_img_arg).strip() == "":
-            raw_img_arg = args.get("include_images")
-        raw_want_images = str(raw_img_arg or "").strip().lower() in ("1", "true", "yes", "on")
-        want_images = bool(allow_images and raw_want_images)
-
-        hist_input: Dict[str, Any] = {}
-        if query:
-            hist_input["query"] = query
-        if who:
-            hist_input["sender"] = who
-        for k_src in ("around", "msg_id", "since", "before_id", "start", "end", "hours", "days"):
-            v_raw = args.get(k_src)
-            if v_raw is not None and not isinstance(v_raw, bool):
-                v_str = str(v_raw).strip()
-                if v_str:
-                    hist_input[k_src] = v_str
-        for k_opt in ("offset", "window"):
-            v_raw = args.get(k_opt)
-            if v_raw is not None and not isinstance(v_raw, bool):
-                v_str = str(v_raw).strip()
-                if v_str:
-                    hist_input[k_opt] = v_str
-        if want_images:
-            hist_input["images"] = "1"
-        hist_input["limit"] = max(1, min(25, lim_val or (15 if (query or who) else 20)))
-        qspec = _chat_history.normalize_history_query(hist_input)
-        qspec["limit"] = max(1, min(25, int(qspec.get("limit") or 15)))
-        qspec["include_images"] = want_images
-        seen.add(f"mcp_hist:{_chat_history.query_fingerprint(qspec)}")
+        want_images = bool(parsed["want_images"])
+        qspec = dict(parsed["qspec"] or {})
+        if fp in seen:
+            return format_mcp_duplicate_response("history")
+        seen.add(fp)
 
         mcp_napcat_call = _build_mcp_napcat_call(napcat_http)
+        hist_max_chars = _chat_history.get_mcp_result_max_chars()
         res = _chat_history.run_query(
             qspec,
             is_group=eff_is_group,
@@ -860,10 +971,10 @@ def execute_mcp_qq_lookup(
             napcat_fn=mcp_napcat_call or (lambda *_a, **_kw: None),
             db_path=runtime_db_path,
             sessions_dir="",
-            max_chars=1100,
+            max_chars=hist_max_chars,
         )
         summary = str((res or {}).get("summary") or "").strip() or "（未找到匹配的历史记录）"
-        safe_summary = _truncate_clean(_san.neutralize_untrusted_delimiters(summary), 1100)
+        safe_summary = _truncate_clean(_san.neutralize_untrusted_delimiters(summary), hist_max_chars)
         matched_count = int((res or {}).get("count") or 0)
         if matched_count > 0:
             _add_taint("history_lookup")
@@ -915,12 +1026,16 @@ def execute_mcp_qq_lookup(
         out_text = f"<data src=history>\n{safe_summary}\n</data>"
         if hint_line:
             out_text = f"{out_text}\n{hint_line}"
+        no_refund = (not bool((res or {}).get("ok"))) or bool((res or {}).get("out_of_range"))
         return {
             "text": out_text,
             "images": image_blocks,
             "has_taint": has_taint,
             "taint_reasons": taint_reasons,
             "is_error": False,
+            "matched_count": matched_count,
+            "duplicate": False,
+            "no_refund": no_refund,
         }
 
     # 4. Read-only sticker search (max 320 chars; NEVER exposes source_chat / source_user / file!)
@@ -932,8 +1047,14 @@ def execute_mcp_qq_lookup(
             "has_taint": False,
             "taint_reasons": [],
             "is_error": False,
+            "matched_count": 0,
+            "duplicate": False,
+            "no_refund": True,
         }
     k_lim = max(1, min(5, lim_val or 5))
+    if fp in seen:
+        return format_mcp_duplicate_response("sticker")
+    seen.add(fp)
     st_cfg = dict(settings_map.get("sticker_library") or {})
     exclude_chat = bool(is_admin_dm and not bool(st_cfg.get("admin_include_chat_stickers", True)))
     items = _sticker_lib.search_top_k(
@@ -944,12 +1065,14 @@ def execute_mcp_qq_lookup(
         sync_backfill=False,
     )
     st_lines: List[str] = ["[表情包候选（用 [[QQ:meme id=编号]] 发送）]"]
+    st_matched = 0
     for it in items[:k_lim]:
         if not isinstance(it, dict):
             continue
         sid_num = int(it.get("id") or 0)
         if sid_num <= 0:
             continue
+        st_matched += 1
         if str(it.get("source") or "").strip() == "chat":
             _add_taint("sticker_chat_metadata")
         nm = _san.sanitize_untrusted_text(str(it.get("name") or ""), single_line=True, max_len=16)
@@ -968,4 +1091,6 @@ def execute_mcp_qq_lookup(
         "has_taint": has_taint,
         "taint_reasons": taint_reasons,
         "is_error": False,
+        "matched_count": st_matched,
+        "duplicate": False,
     }

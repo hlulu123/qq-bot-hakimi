@@ -582,7 +582,9 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase, IsolatedProjectMixi
         bot_plugins.discover_plugins(force=True)
         bot_plugins.invalidate_cache()
 
-        self.srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
+        self.srv = webui_server.HajimiHTTPServer(
+            ("127.0.0.1", 0), webui_server.HajimiRequestHandler, require_auth=True
+        )
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()

@@ -631,7 +631,8 @@ class TestFix2AndFix3CoreDaemon(unittest.TestCase):
                     # Ambient miss #1 -> streak becomes 1
                     await daemon._execute_single_turn("g:50001", ev_amb, tx_amb, is_ambient=True)
                     self.assertEqual(daemon._envelope_miss_streaks.get("g:50001"), 1)
-                    self.assertEqual(header_calls[-1]["allow_lookup"], False)
+                    # 12-14: ambient turns may look things up too (AMBIENT_LOOKUP_ENABLED, default on, no hourly cap)
+                    self.assertEqual(header_calls[-1]["allow_lookup"], True)
 
                     # Ambient miss #2 -> streak becomes 2
                     ev_amb["message_id"] = "2003"

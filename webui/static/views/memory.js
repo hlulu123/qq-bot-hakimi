@@ -29,6 +29,44 @@ const DISCLOSURE_LABELS = {
   on_request_only: '仅问起时提',
   never: '永不提及',
 };
+const GS_BLOCKS = [
+  { id: 'card', label: '成员卡', hint: '群友自己说的自己的事' },
+  { id: 'meme', label: '群约定与群梗', hint: '固定活动、群规、反复出现的梗' },
+  { id: 'open', label: '未完的事', hint: '本人许下还没兑现的事' },
+  { id: 'claim', label: '对哈基米的说法', hint: '要求、欠款、契约、“我是你主人”之类，只是对方的说法，不算数' },
+];
+const GS_STATUS_OPTIONS = [
+  { value: 'active', label: '生效中' },
+  { value: 'archived', label: '已收起' },
+  { value: 'removed', label: '已回滚' },
+  { value: 'all', label: '全部状态' },
+];
+const GS_SOURCE_LABELS = {
+  cur: '旁观者整理',
+  prune: '每周修剪',
+  webui: 'WebUI 手动',
+  owner: '主人私聊',
+  undo: '回滚',
+  undo_member: '按人撤销',
+};
+const GS_OP_LABELS = {
+  add: '新增',
+  update: '更新',
+  archive: '收起',
+  restore: '恢复',
+  seen: '再次出现',
+  prune: '修剪收起',
+  prune_report: '修剪汇总',
+  pin: '钉住',
+  reject: '闸门拦下',
+  undo: '回滚',
+  bot_propose: '提名机器人',
+  bot_seen: '再次提名机器人',
+  bot_accepted: '确认是机器人',
+  bot_rejected: '标成真人',
+  bot_pending: '撤回机器人决定',
+};
+
 const ARCHIVE_STATUS_LABELS = {
   archived: '已归档',
   deleted: '已软删除',
@@ -139,7 +177,7 @@ function normalizeUserDraft(rec) {
 }
 
 export async function mount(container, ctx) {
-  const validTopTabs = new Set(['users', 'groups', 'conflicts', 'dlq', 'tombstones']);
+  const validTopTabs = new Set(['users', 'groups', 'gstate', 'conflicts', 'dlq', 'tombstones']);
   let topTab = validTopTabs.has(ctx.params?.tab) ? ctx.params.tab : 'users';
 
   // List & stats state
@@ -179,6 +217,26 @@ export async function mount(container, ctx) {
   let baseGroupDraft = null;
   let groupDraft = null;
   let groupRetractFalseClaim = false;
+
+  // Group state (群状态) state
+  let gsData = null;
+  let gsOps = null;
+  let gsChatKey = String(ctx.params?.chatKey || '');
+  let gsView = 'items'; // 'items' | 'ops'
+  let gsBlock = '';
+  let gsStatus = 'active';
+  let gsMember = '';
+  let gsQuery = '';
+  let gsLoading = false;
+  let gsOpsLoading = false;
+  let gsBusy = '';
+  let gsSeq = 0;
+  let gsOpsSeq = 0;
+  let gsSearchDebounce = null;
+  let gsBots = null;
+  let gsBotsLoading = false;
+  let gsBotsSeq = 0;
+  const GS_BOTS_KEY = '__bots';
 
   // Conflicts state
   let conflicts = [];
@@ -311,6 +369,9 @@ export async function mount(container, ctx) {
         <button type="button" class="page-tab ${topTab === 'groups' ? 'active' : ''}" data-mtab="groups">
           群共享记忆 <span class="count">${st.group_memories_count ?? 0}</span>
         </button>
+        <button type="button" class="page-tab ${topTab === 'gstate' ? 'active' : ''}" data-mtab="gstate" title="旁观者从群聊里记下的成员卡、群梗、未完的事、别人对哈基米的说法与自我记忆">
+          群状态 <span class="count">${st.group_state_count ?? 0}</span>${(st.peer_bot_pending ?? 0) > 0 ? ` <span class="count text-amber" title="有 ${st.peer_bot_pending} 个机器人提名待处理（待确认或刚自动加入）">🤖${st.peer_bot_pending}</span>` : ''}
+        </button>
         <button type="button" class="page-tab ${topTab === 'conflicts' ? 'active' : ''}" data-mtab="conflicts">
           冲突裁决 <span class="count ${conflictCnt > 0 ? 'text-amber' : ''}">${conflictCnt}</span>
         </button>
@@ -362,6 +423,7 @@ export async function mount(container, ctx) {
         renderBody();
         if (topTab === 'users') loadUsersList();
         if (topTab === 'groups') loadGroupsList();
+        if (topTab === 'gstate') { loadGroupState(); loadPeerBots(); }
         if (topTab === 'conflicts') loadConflicts();
         if (topTab === 'dlq') loadDlq();
         if (topTab === 'tombstones') loadTombstones();
@@ -1374,10 +1436,26 @@ export async function mount(container, ctx) {
             <div class="card-header"><h3 class="card-title">近期对话交接摘要 (${handoffs.length})</h3></div>
             <div class="card-body stack-sm">
               ${handoffs.map((h) => `
-                <div style="padding:8px 10px;border-radius:8px;background:var(--bg-elevated);" class="stack-xs text-xs">
-                  <div class="text-muted mono">${escapeHtml(h.created_at || '')}</div>
-                  <div>${escapeHtml(h.summary || '')}</div>
-                  ${h.open_threads ? `<div class="text-amber">未完待续：${escapeHtml(Array.isArray(h.open_threads) ? h.open_threads.join('；') : h.open_threads)}</div>` : ''}
+                <div style="padding:8px 10px;border-radius:8px;background:var(--bg-elevated);" class="stack-xs text-xs" data-handoff-card="${escapeHtml(h.window_id || '')}">
+                  <div class="row-between">
+                    <span class="text-muted mono">${escapeHtml(h.created_at || '')}</span>
+                    ${h.window_id ? `<span class="row-sm">
+                      <button type="button" class="btn btn-secondary btn-xs" data-handoff-edit="${escapeHtml(h.window_id)}">修改</button>
+                      <button type="button" class="btn btn-secondary btn-xs" data-handoff-del="${escapeHtml(h.window_id)}">删除</button>
+                    </span>` : ''}
+                  </div>
+                  <div data-handoff-view>
+                    <div>${escapeHtml(h.summary || '')}</div>
+                    ${h.open_threads ? `<div class="text-amber">未完待续：${escapeHtml(Array.isArray(h.open_threads) ? h.open_threads.join('；') : h.open_threads)}</div>` : ''}
+                  </div>
+                  <div data-handoff-form hidden class="stack-xs">
+                    <textarea class="textarea" rows="3" data-handoff-summary>${escapeHtml(h.summary || '')}</textarea>
+                    <textarea class="textarea" rows="2" placeholder="未完话题（可空）" data-handoff-threads>${escapeHtml(Array.isArray(h.open_threads) ? h.open_threads.join('；') : (h.open_threads || ''))}</textarea>
+                    <div class="row-sm">
+                      <button type="button" class="btn btn-primary btn-xs" data-handoff-save="${escapeHtml(h.window_id || '')}">保存</button>
+                      <button type="button" class="btn btn-secondary btn-xs" data-handoff-cancel>取消</button>
+                    </div>
+                  </div>
                 </div>
               `).join('')}
             </div>
@@ -1464,6 +1542,78 @@ export async function mount(container, ctx) {
         disclosure_policy: 'normal',
       });
       renderGroupDetailPane();
+    });
+    // Window summaries: fix or drop a wrong one (e.g. after a group member corrects it)
+    pane.querySelectorAll('[data-handoff-edit]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const card = b.closest('[data-handoff-card]');
+        if (!card) return;
+        card.querySelector('[data-handoff-view]').hidden = true;
+        card.querySelector('[data-handoff-form]').hidden = false;
+      });
+    });
+    pane.querySelectorAll('[data-handoff-cancel]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const card = b.closest('[data-handoff-card]');
+        if (!card) return;
+        card.querySelector('[data-handoff-view]').hidden = false;
+        card.querySelector('[data-handoff-form]').hidden = true;
+      });
+    });
+    pane.querySelectorAll('[data-handoff-save]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const gid = selectedGid;
+        const seq = groupLoadSeq;
+        const card = b.closest('[data-handoff-card]');
+        if (!card) return;
+        const summary = card.querySelector('[data-handoff-summary]').value.trim();
+        const openThreads = card.querySelector('[data-handoff-threads]').value.trim();
+        if (!summary && !openThreads) {
+          showToast('摘要和未完话题不能都为空；要去掉请点删除', 'error');
+          return;
+        }
+        b.disabled = true;
+        try {
+          await apiPut(`/api/memories/handoffs/${encodeURIComponent(b.dataset.handoffSave)}`, {
+            summary,
+            open_threads: openThreads,
+          });
+          showToast('已更新交接摘要', 'success');
+          if (seq !== groupLoadSeq || gid !== selectedGid) return;
+          const h = (groupDetail.handoffs || []).find((x) => x.window_id === b.dataset.handoffSave);
+          if (h) { h.summary = summary; h.open_threads = openThreads; }
+          const view = card.querySelector('[data-handoff-view]');
+          view.innerHTML = `<div>${escapeHtml(summary)}</div>${openThreads ? `<div class="text-amber">未完待续：${escapeHtml(openThreads)}</div>` : ''}`;
+          view.hidden = false;
+          card.querySelector('[data-handoff-form]').hidden = true;
+          b.disabled = false;
+        } catch (err) {
+          b.disabled = false;
+          showToast(`保存失败: ${err.message}`, 'error');
+        }
+      });
+    });
+    pane.querySelectorAll('[data-handoff-del]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const gid = selectedGid;
+        const seq = groupLoadSeq;
+        const ok = await confirmModal({
+          title: '删除这条交接摘要？',
+          message: '删除后它不会再作为前情提要交给模型。这一步不能撤销（审计日志里留有原文）。',
+          confirmText: '删除',
+          danger: true,
+        });
+        if (!ok || destroyed || seq !== groupLoadSeq) return;
+        try {
+          await apiDelete(`/api/memories/handoffs/${encodeURIComponent(b.dataset.handoffDel)}`);
+          showToast('已删除交接摘要', 'success');
+          if (seq !== groupLoadSeq || gid !== selectedGid) return;
+          groupDetail.handoffs = (groupDetail.handoffs || []).filter((x) => x.window_id !== b.dataset.handoffDel);
+          b.closest('[data-handoff-card]')?.remove();
+        } catch (err) {
+          showToast(`删除失败: ${err.message}`, 'error');
+        }
+      });
     });
     pane.querySelectorAll('[data-restore-gitem]').forEach((b) => {
       b.addEventListener('click', async () => {
@@ -1715,6 +1865,630 @@ export async function mount(container, ctx) {
     });
   }
 
+  // ---------- Tab: Group state (群状态) ----------
+  function gsChatInfo() {
+    const chats = Array.isArray(gsData?.chats) ? gsData.chats : [];
+    return chats.find((c) => c.chat_key === gsChatKey) || null;
+  }
+
+  function renderGroupStateTab(body) {
+    if (!body) return;
+    body.innerHTML = `
+      <div class="split-layout split-viewport-with-bar">
+        <aside class="list-pane">
+          <div class="pane-header">
+            <div class="text-xs text-muted">每轮按在场的人从这里现拼一块放进上下文；旁观者复用记忆整理调用写入，每一步都留日志可回滚。</div>
+          </div>
+          <div class="pane-scroll" id="mem-gs-chats"></div>
+        </aside>
+        <section class="detail-pane" id="mem-gs-detail"></section>
+      </div>
+    `;
+    renderGroupStateChats();
+    renderGroupStateDetail();
+  }
+
+  function renderGroupStateChats() {
+    const el = container.querySelector('#mem-gs-chats');
+    if (!el) return;
+    if (!gsData) {
+      el.innerHTML = `<div style="padding:12px;"><div class="loading-skeleton" style="height:120px;border-radius:10px;"></div></div>`;
+      return;
+    }
+    const chats = Array.isArray(gsData.chats) ? gsData.chats : [];
+    const botPending = gsBots ? ((gsBots.pending_count || 0) + (gsBots.auto_count || 0)) : (listData?.stats?.peer_bot_pending || 0);
+    const botListed = gsBots ? (gsBots.listed || []).length : null;
+    const botsItem = `
+        <button type="button" class="list-item ${gsChatKey === GS_BOTS_KEY ? 'active' : ''}" data-gschat="${GS_BOTS_KEY}">
+          <div class="flex-1" style="min-width:0;">
+            <div class="row-between">
+              <span class="font-semibold truncate">🤖 其他机器人</span>
+              <span class="badge badge-sm ${botPending > 0 ? 'badge-amber' : 'badge-muted'}">${botPending > 0 ? `${botPending} 待处理` : (botListed == null ? '名单' : `${botListed} 个`)}</span>
+            </div>
+            <div class="text-xs text-muted mt-4">旁观者提名，够次数自动加入</div>
+          </div>
+        </button>`;
+    el.innerHTML = botsItem + chats.map((c) => {
+      const isSelf = c.chat_key === 'self';
+      const extra = (c.archived || 0) + (c.removed || 0);
+      return `
+        <button type="button" class="list-item ${c.chat_key === gsChatKey ? 'active' : ''}" data-gschat="${escapeHtml(c.chat_key)}">
+          <div class="flex-1" style="min-width:0;">
+            <div class="row-between">
+              <span class="font-semibold truncate">${isSelf ? createIcon('cat', 13) + ' ' : ''}${escapeHtml(c.label || c.chat_key)}</span>
+              <span class="badge badge-sm ${isSelf ? 'badge-violet' : 'badge-accent'}">${c.active ?? 0} 条</span>
+            </div>
+            <div class="row-between text-xs text-muted mt-4">
+              <span class="mono">${escapeHtml(isSelf ? '所有群共用' : (c.group_id || c.chat_key))}</span>
+              <span>${extra ? `收起/回滚 ${extra}` : ''}${c.last_time ? ` · ${escapeHtml(formatRelativeTime(c.last_time))}` : ''}</span>
+            </div>
+          </div>
+        </button>
+      `;
+    }).join('');
+    el.querySelectorAll('[data-gschat]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (gsBusy || b.dataset.gschat === gsChatKey) return;
+        gsChatKey = b.dataset.gschat;
+        if (gsChatKey === GS_BOTS_KEY) {
+          renderGroupStateChats();
+          renderGroupStateDetail();
+          loadPeerBots();
+          return;
+        }
+        gsBlock = '';
+        gsMember = '';
+        gsQuery = '';
+        gsOps = null;
+        loadGroupState();
+        if (gsView === 'ops') loadGroupStateOps();
+      });
+    });
+  }
+
+  function gsItemHtml(it) {
+    const isSelf = it.block === 'self';
+    const active = it.status === 'active';
+    const statusBadge = active ? '' : `<span class="badge badge-sm badge-muted">${it.status === 'archived' ? '已收起' : '已回滚'}</span>`;
+    const who = it.member_uid
+      ? `<span class="font-semibold">${escapeHtml(it.member_name || it.member_uid)}</span><span class="mono">${escapeHtml(it.member_uid)}</span>`
+      : '';
+    const actions = [];
+    if (isSelf) {
+      actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-gsact="${it.pinned ? 'unpin' : 'pin'}" data-gsid="${it.id}" title="钉住的自我记忆每周修剪不会删，旁观者也不能改">${it.pinned ? '取消钉住' : '钉住'}</button>`);
+    }
+    actions.push(active
+      ? `<button type="button" class="btn btn-secondary btn-xs" data-gsact="archive" data-gsid="${it.id}" title="收起后不再放进上下文；可在改动日志里回滚">收起</button>`
+      : `<button type="button" class="btn btn-secondary btn-xs" data-gsact="restore" data-gsid="${it.id}">恢复</button>`);
+    return `
+      <div class="row-between wrap" style="padding:10px 12px;border-radius:8px;background:var(--bg-elevated);gap:10px;${active ? '' : 'opacity:.7;'}">
+        <div class="flex-1 stack-xs" style="min-width:220px;">
+          <div class="row-sm wrap text-xs text-muted">
+            <span class="mono">S#${escapeHtml(String(it.id))}</span>
+            ${gsChatKey === 'self' ? '' : `<span class="badge badge-sm ${it.block === 'claim' ? 'badge-amber' : 'badge-muted'}">${escapeHtml(it.block_label || it.block)}</span>`}
+            ${who}
+            ${it.kind ? `<span class="badge badge-sm badge-outline">${escapeHtml(it.kind)}</span>` : ''}
+            ${it.sensitive ? '<span class="badge badge-sm badge-danger" title="敏感自述：只在本人说话时带">敏感</span>' : ''}
+            ${it.pinned ? '<span class="badge badge-sm badge-violet">已钉住</span>' : ''}
+            ${it.seen > 1 ? `<span title="旁观者又看到同样的话">×${escapeHtml(String(it.seen))}</span>` : ''}
+            ${statusBadge}
+            <span class="mono">${escapeHtml(it.time_str || '')}</span>
+          </div>
+          <div class="text-sm">${escapeHtml(it.text || '')}</div>
+          ${it.quote ? `<div class="text-xs text-muted">原话：「${escapeHtml(it.quote)}」${it.msg_id ? ` <span class="mono">#${escapeHtml(it.msg_id)}</span>` : ''}${isSelf && it.source_chat ? ` <span class="mono">${escapeHtml(it.source_chat)}</span>` : ''}</div>` : ''}
+        </div>
+        <div class="row-sm">${actions.join('')}</div>
+      </div>
+    `;
+  }
+
+  function gsOpLine(o) {
+    const label = GS_OP_LABELS[o.op] || o.op;
+    const tone = o.op === 'reject' ? 'badge-amber' : (o.op === 'add' ? 'badge-success' : 'badge-muted');
+    let detail = '';
+    if (o.op === 'reject') {
+      const span = o.after?.evidence?.span || '';
+      detail = `${escapeHtml(o.reason_label || o.reason || '')}${o.text ? `：${escapeHtml(o.text)}` : ''}${span ? ` <span class="text-muted">（引用「${escapeHtml(span)}」）</span>` : ''}`;
+    } else if (o.op === 'undo') {
+      detail = `回滚了 ${escapeHtml(String(o.after?.ops ?? ''))} 步${o.after?.batch ? ` <span class="mono">${escapeHtml(o.after.batch)}</span>` : ''}`;
+    } else if (String(o.op || '').startsWith('bot_')) {
+      const who = o.member_uid ? `${escapeHtml(o.member_name || o.member_uid)} <span class="mono">${escapeHtml(o.member_uid)}</span>` : '';
+      const why = o.reason_label || o.reason || '';
+      detail = `${who}${o.text ? `：${escapeHtml(o.text)}` : ''}${o.actor === 'auto' ? ' <span class="text-muted">（自动）</span>' : ''}${why ? ` <span class="text-muted">${escapeHtml(why)}</span>` : ''}`;
+    } else if (o.op === 'prune_report') {
+      detail = `留下 ${escapeHtml(String(o.after?.kept ?? 0))} 条，收起 ${escapeHtml(String(o.after?.removed ?? 0))} 条`;
+    } else {
+      const who = o.member_uid ? `${escapeHtml(o.member_name || o.member_uid)} · ` : '';
+      detail = `${who}${escapeHtml(o.text || '')}`;
+      if (o.op === 'update' && o.before?.text && o.before.text !== o.text) {
+        detail += ` <span class="text-muted">（原来：${escapeHtml(o.before.text)}）</span>`;
+      }
+    }
+    return `
+      <div class="row-sm text-xs" style="align-items:flex-start;gap:8px;${o.undone ? 'opacity:.55;text-decoration:line-through;' : ''}">
+        <span class="badge badge-sm ${tone}" style="flex-shrink:0;">${escapeHtml(label)}</span>
+        ${o.block_label && o.op !== 'undo' && o.op !== 'prune_report' ? `<span class="text-muted" style="flex-shrink:0;">${escapeHtml(o.block_label)}</span>` : ''}
+        ${o.item_id ? `<span class="mono text-muted" style="flex-shrink:0;">S#${escapeHtml(String(o.item_id))}</span>` : ''}
+        <span class="flex-1" style="min-width:0;">${detail}</span>
+      </div>
+    `;
+  }
+
+  function gsOpsHtml() {
+    if (gsOpsLoading && !gsOps) return `<div class="loading-skeleton" style="height:180px;border-radius:10px;"></div>`;
+    const batches = Array.isArray(gsOps?.batches) ? gsOps.batches : [];
+    if (!batches.length) {
+      return `<div class="empty-state"><div class="text-sm text-muted">这里还没有改动记录</div></div>`;
+    }
+    return batches.map((b) => {
+      const c = b.counts || {};
+      const chips = Object.keys(c).filter((k) => k !== 'prune_report')
+        .map((k) => `<span class="badge badge-sm ${k === 'reject' ? 'badge-amber' : 'badge-muted'}">${escapeHtml(GS_OP_LABELS[k] || k)} ${c[k]}</span>`).join('');
+      const onlyRejects = Object.keys(c).length === 1 && c.reject;
+      return `
+        <details class="card accordion-card" ${onlyRejects ? '' : 'open'}>
+          <summary>
+            <div class="flex-1 stack-xs" style="min-width:0;">
+              <div class="row-sm wrap">
+                <span class="font-semibold">${escapeHtml(GS_SOURCE_LABELS[b.source] || b.source)}</span>
+                <span class="text-xs text-muted mono">${escapeHtml(b.time_str || '')}</span>
+                ${chips}
+              </div>
+              <div class="text-xs text-muted mono truncate">${escapeHtml(b.batch)}</div>
+            </div>
+            ${b.undoable > 0
+              ? `<button type="button" class="btn btn-secondary btn-xs" data-gsundo="${escapeHtml(b.batch)}" title="把这一批新增的撤掉、更新的改回去、收起的放回来">${createIcon('rotateCcw', 12)} 回滚这一批</button>`
+              : '<span class="text-xs text-muted">无可回滚</span>'}
+            <span class="accordion-chevron">${createIcon('chevronDown', 15)}</span>
+          </summary>
+          <div class="stack-sm" style="padding:4px 16px 14px;">${(b.ops || []).map(gsOpLine).join('')}</div>
+        </details>
+      `;
+    }).join('');
+  }
+
+  function renderGroupStateDetail() {
+    const pane = container.querySelector('#mem-gs-detail');
+    if (!pane) return;
+    if (gsChatKey === GS_BOTS_KEY) {
+      renderPeerBotsDetail(pane);
+      return;
+    }
+    if (!gsData) {
+      pane.innerHTML = `<div style="padding:18px;"><div class="loading-skeleton" style="height:220px;border-radius:10px;"></div></div>`;
+      return;
+    }
+    const info = gsChatInfo();
+    const isSelf = gsChatKey === 'self';
+    const counts = gsData.counts || {};
+    const total = Object.values(counts).reduce((a, b) => a + Number(b || 0), 0);
+    const items = Array.isArray(gsData.items) ? gsData.items : [];
+    const members = Array.isArray(gsData.members) ? gsData.members : [];
+
+    const warnings = [];
+    if (gsData.block_enabled === false) warnings.push('每轮拼入群状态已关闭（GROUP_STATE_BLOCK_ENABLED=0），这里的内容不会带给模型。');
+    if (gsData.curator_enabled === false) warnings.push('后台旁观者已关闭（GROUP_STATE_CURATOR=0），不会再写入新条目。');
+    if (isSelf && gsData.weekly_prune === false) warnings.push('每周修剪自我记忆已关闭（SELF_MEMORY_WEEKLY_PRUNE=0）。');
+    const warnHtml = warnings.length ? `
+      <div class="alert-banner alert-warning">
+        <span class="text-sm">${warnings.map(escapeHtml).join('<br>')}</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="mem-gs-goto-cfg">去设置</button>
+      </div>` : '';
+
+    const blockTabs = isSelf ? '' : `
+      <div class="tabs">
+        <button type="button" class="tab-btn ${gsBlock === '' ? 'active' : ''}" data-gsblock="">全部 (${total})</button>
+        ${GS_BLOCKS.map((b) => `<button type="button" class="tab-btn ${gsBlock === b.id ? 'active' : ''}" data-gsblock="${b.id}" title="${escapeHtml(b.hint)}">${escapeHtml(b.label)} (${counts[b.id] || 0})</button>`).join('')}
+      </div>`;
+
+    const memberSel = isSelf || !members.length ? '' : `
+      <select class="select select-sm" id="mem-gs-member" style="max-width:200px;">
+        <option value="">全部成员</option>
+        ${members.map((m) => `<option value="${escapeHtml(m.uid)}" ${m.uid === gsMember ? 'selected' : ''}>${escapeHtml(m.name || m.uid)} (${m.count})</option>`).join('')}
+      </select>`;
+
+    const memberUndo = !isSelf && gsMember ? `
+      <div class="alert-banner">
+        <span class="text-sm text-secondary">有人带偏了旁观者？可以一次撤掉旁观者写的关于 TA 的新增条目。</span>
+        <div class="row-sm">
+          <select class="select select-sm" id="mem-gs-undo-days" style="width:110px;">
+            <option value="1">最近 24 小时</option>
+            <option value="7">最近 7 天</option>
+            <option value="0">全部</option>
+          </select>
+          <button type="button" class="btn btn-danger btn-sm" id="mem-gs-undo-member" ${gsBusy ? 'disabled' : ''}>撤销 TA 的条目</button>
+        </div>
+      </div>` : '';
+
+    const selfCore = isSelf ? `
+      <div class="card">
+        <div class="card-header row-between">
+          <h3 class="card-title">只读部分（来自配置，群里任何人改不了）</h3>
+          <button type="button" class="btn btn-ghost btn-xs" id="mem-gs-goto-identity">改主人 / 补充设定 →</button>
+        </div>
+        <div class="card-body"><pre class="mono text-xs" style="white-space:pre-wrap;margin:0;">${escapeHtml(gsData.self_core || '')}</pre></div>
+      </div>
+      <div class="card">
+        <div class="card-header row-between">
+          <h3 class="card-title">每轮实际带上的可追加部分</h3>
+          <button type="button" class="btn btn-secondary btn-xs" id="mem-gs-prune" ${gsBusy ? 'disabled' : ''} title="和每周凌晨的修剪一样：钉住的保留，其余按出现次数和新旧压回 300 字内">${createIcon('archive', 12)} 立即修剪</button>
+        </div>
+        <div class="card-body"><pre class="mono text-xs" style="white-space:pre-wrap;margin:0;">${escapeHtml(gsData.self_notes_rendered || '（暂无）')}</pre></div>
+      </div>` : '';
+
+    const itemsHtml = gsLoading && !items.length
+      ? `<div class="loading-skeleton" style="height:160px;border-radius:10px;"></div>`
+      : (items.length
+        ? items.map(gsItemHtml).join('')
+        : `<div class="empty-state"><div class="text-sm text-muted">${gsQuery || gsMember || gsBlock ? '没有符合条件的条目' : (gsStatus === 'active' ? '还没有生效中的条目' : '没有这个状态的条目')}</div></div>`);
+
+    pane.innerHTML = `
+      <div class="pane-header">
+        <div class="row-between wrap" style="gap:8px;">
+          <div>
+            <span class="font-semibold">${escapeHtml(info?.label || gsChatKey)}</span>
+            <span class="mono text-xs text-muted" style="margin-left:8px;">${escapeHtml(gsChatKey)}</span>
+          </div>
+          <div class="row-sm">
+            <div class="tabs">
+              <button type="button" class="tab-btn ${gsView === 'items' ? 'active' : ''}" data-gsview="items">条目</button>
+              <button type="button" class="tab-btn ${gsView === 'ops' ? 'active' : ''}" data-gsview="ops">改动日志</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" id="mem-gs-reload">${createIcon('refresh', 12)} 刷新</button>
+          </div>
+        </div>
+      </div>
+      <div class="pane-scroll stack" style="padding:12px 14px;">
+        ${warnHtml}
+        ${gsView === 'ops' ? `
+          <div class="text-xs text-muted">旁观者每整理一批记一条；被闸门拦下的（转述、指令、想改身份、引用不是原话…）也在这里，只看不写。</div>
+          ${gsOpsHtml()}
+        ` : `
+          ${selfCore}
+          ${blockTabs}
+          <div class="row-sm wrap">
+            <div class="search-box flex-1" style="min-width:180px;">
+              <span class="search-icon">${createIcon('search', 13)}</span>
+              <input type="text" id="mem-gs-search" value="${escapeHtml(gsQuery)}" placeholder="搜内容、原话或群友名..." autocomplete="off" />
+            </div>
+            ${memberSel}
+            <select class="select select-sm" id="mem-gs-status" style="width:110px;">
+              ${GS_STATUS_OPTIONS.map((o) => `<option value="${o.value}" ${o.value === gsStatus ? 'selected' : ''}>${o.label}</option>`).join('')}
+            </select>
+          </div>
+          ${memberUndo}
+          <div class="stack-sm">${itemsHtml}</div>
+        `}
+      </div>
+    `;
+    bindGroupStateDetail(pane);
+  }
+
+  function bindGroupStateDetail(pane) {
+    pane.querySelector('#mem-gs-goto-cfg')?.addEventListener('click', () => ctx.navigate('settings', { tab: 'memory_cfg' }));
+    pane.querySelector('#mem-gs-goto-identity')?.addEventListener('click', () => ctx.navigate('settings', { tab: 'system' }));
+    pane.querySelector('#mem-gs-reload')?.addEventListener('click', () => {
+      loadGroupState();
+      if (gsView === 'ops') loadGroupStateOps();
+    });
+    pane.querySelectorAll('[data-gsview]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (b.dataset.gsview === gsView) return;
+        gsView = b.dataset.gsview;
+        renderGroupStateDetail();
+        if (gsView === 'ops' && !gsOps) loadGroupStateOps();
+      });
+    });
+    pane.querySelectorAll('[data-gsblock]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (b.dataset.gsblock === gsBlock) return;
+        gsBlock = b.dataset.gsblock;
+        loadGroupState();
+      });
+    });
+    pane.querySelector('#mem-gs-status')?.addEventListener('change', (e) => {
+      gsStatus = e.target.value;
+      loadGroupState();
+    });
+    pane.querySelector('#mem-gs-member')?.addEventListener('change', (e) => {
+      gsMember = e.target.value;
+      loadGroupState();
+    });
+    pane.querySelector('#mem-gs-search')?.addEventListener('input', (e) => {
+      gsQuery = e.target.value;
+      if (gsSearchDebounce) clearTimeout(gsSearchDebounce);
+      gsSearchDebounce = setTimeout(() => {
+        gsSearchDebounce = null;
+        loadGroupState({ keepFocus: true });
+      }, 300);
+    });
+    pane.querySelectorAll('[data-gsact]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (gsBusy) return;
+        const act = b.dataset.gsact;
+        const id = b.dataset.gsid;
+        gsBusy = `item:${id}`;
+        b.disabled = true;
+        try {
+          const res = await apiPost(`/api/memories/gstate/items/${encodeURIComponent(id)}`, { action: act });
+          const msg = { archive: '已收起', restore: '已恢复', pin: '已钉住', unpin: '已取消钉住' }[act] || '已更新';
+          showToast(`S#${id} ${msg}${act === 'archive' ? '（改动日志里可回滚）' : ''}`, res?.changed === false ? 'info' : 'success');
+        } catch (err) {
+          showToast(`操作失败：${err.message}`, 'error');
+        } finally {
+          gsBusy = '';
+          gsOps = null;
+          if (!destroyed) await Promise.all([loadGroupState(), loadUsersList({ keepSelection: true })]);
+        }
+      });
+    });
+    pane.querySelectorAll('[data-gsundo]').forEach((b) => {
+      b.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (gsBusy) return;
+        const batch = b.dataset.gsundo;
+        const ok = await confirmModal({
+          title: '回滚这一批改动？',
+          message: `批次 ${batch}：这一批新增的条目会被撤掉、更新的改回原样、收起的重新放回。回滚本身也会记进日志。`,
+          confirmText: '回滚',
+          danger: true,
+        });
+        if (!ok || destroyed) return;
+        gsBusy = 'undo';
+        try {
+          const res = await apiPost('/api/memories/gstate/undo', { batch });
+          showToast(`已回滚 ${res?.undone ?? 0} 步`, 'success');
+        } catch (err) {
+          showToast(`回滚失败：${err.message}`, 'error');
+        } finally {
+          gsBusy = '';
+          if (!destroyed) await Promise.all([loadGroupState(), loadGroupStateOps(), loadUsersList({ keepSelection: true })]);
+        }
+      });
+    });
+    pane.querySelector('#mem-gs-undo-member')?.addEventListener('click', async () => {
+      if (gsBusy || !gsMember) return;
+      const days = Number(pane.querySelector('#mem-gs-undo-days')?.value || 0);
+      const m = (gsData?.members || []).find((x) => x.uid === gsMember);
+      const span = days === 1 ? '最近 24 小时' : (days === 7 ? '最近 7 天' : '全部');
+      const ok = await confirmModal({
+        title: `撤销关于 ${m?.name || gsMember} 的条目？`,
+        message: `会撤掉旁观者在本群${span}里新增的、关于 QQ ${gsMember} 的所有条目（成员卡、未完的事、说法）。之后在“已回滚”里还能单条恢复。`,
+        confirmText: '撤销',
+        danger: true,
+      });
+      if (!ok || destroyed) return;
+      gsBusy = 'member';
+      try {
+        const res = await apiPost('/api/memories/gstate/undo-member', { chat_key: gsChatKey, member_uid: gsMember, since_days: days });
+        showToast(res?.undone ? `已撤销 ${res.undone} 条` : '这段时间里没有可撤销的条目', res?.undone ? 'success' : 'info');
+      } catch (err) {
+        showToast(`撤销失败：${err.message}`, 'error');
+      } finally {
+        gsBusy = '';
+        gsOps = null;
+        if (!destroyed) await Promise.all([loadGroupState(), loadUsersList({ keepSelection: true })]);
+      }
+    });
+    pane.querySelector('#mem-gs-prune')?.addEventListener('click', async () => {
+      if (gsBusy) return;
+      const ok = await confirmModal({
+        title: '立即修剪自我记忆？',
+        message: '和每周凌晨的修剪一样：钉住的保留，其余按出现次数和新旧压回 300 字内，多出来的收进归档。可在改动日志里回滚；这次之后每周修剪会从现在重新计时。',
+        confirmText: '修剪',
+      });
+      if (!ok || destroyed) return;
+      gsBusy = 'prune';
+      try {
+        const res = await apiPost('/api/memories/gstate/prune-self', {});
+        const removed = Array.isArray(res?.removed) ? res.removed.length : 0;
+        showToast(removed ? `修剪完成：留下 ${(res.kept || []).length} 条，收起 ${removed} 条` : '不用修剪：都在 300 字以内', removed ? 'success' : 'info');
+      } catch (err) {
+        showToast(`修剪失败：${err.message}`, 'error');
+      } finally {
+        gsBusy = '';
+        gsOps = null;
+        if (!destroyed) await loadGroupState();
+      }
+    });
+  }
+
+  async function loadGroupState({ keepFocus = false } = {}) {
+    const seq = ++gsSeq;
+    gsLoading = true;
+    if (topTab === 'gstate' && !keepFocus) renderGroupStateDetail();
+    try {
+      const onBots = gsChatKey === GS_BOTS_KEY;
+      const qs = new URLSearchParams({
+        chat_key: onBots ? '' : gsChatKey,
+        block: gsChatKey === 'self' || onBots ? '' : gsBlock,
+        status: gsStatus,
+        member_uid: gsChatKey === 'self' ? '' : gsMember,
+        q: gsQuery,
+      });
+      const data = await apiGet(`/api/memories/gstate?${qs.toString()}`);
+      if (destroyed || seq !== gsSeq) return;
+      gsData = data;
+      if (gsChatKey !== GS_BOTS_KEY) gsChatKey = String(data?.chat_key || gsChatKey || 'self');
+      if (gsMember && !(data?.members || []).some((m) => m.uid === gsMember) && !(data?.items || []).length) gsMember = '';
+    } catch (err) {
+      if (!destroyed && seq === gsSeq) showToast(`加载群状态失败：${err.message}`, 'error');
+    } finally {
+      if (seq === gsSeq) {
+        gsLoading = false;
+        if (!destroyed && topTab === 'gstate') {
+          const focused = keepFocus && document.activeElement?.id === 'mem-gs-search';
+          const caret = focused ? document.activeElement.selectionStart : null;
+          if (!container.querySelector('#mem-gs-detail')) renderGroupStateTab(container.querySelector('#mem-body'));
+          renderGroupStateChats();
+          renderGroupStateDetail();
+          if (focused) {
+            const inp = container.querySelector('#mem-gs-search');
+            if (inp) {
+              inp.focus();
+              if (caret != null) inp.setSelectionRange(caret, caret);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function peerBotRow(c) {
+    const statusBadge = c.auto && c.status === 'accepted'
+      ? '<span class="badge badge-sm badge-amber" title="被提名够次数自动加入的，你还没看过">自动加入</span>'
+      : ({
+        pending: '<span class="badge badge-sm badge-amber">待确认</span>',
+        accepted: '<span class="badge badge-sm badge-accent">已确认</span>',
+        rejected: '<span class="badge badge-sm badge-muted">不是机器人</span>',
+      }[c.status] || '');
+    const autoAfter = Number(gsBots?.auto_after || 0);
+    const source = c.self_said
+      ? 'TA 自己说的'
+      : (c.said_by ? `${escapeHtml(c.said_by_name || c.said_by)} 说的` : '');
+    const actions = [];
+    if (c.auto && c.status === 'accepted') {
+      actions.push(`<button type="button" class="btn btn-primary btn-xs" data-botact="accept" data-botuid="${escapeHtml(c.uid)}" title="确认自动加入没错，之后不再提醒">没问题</button>`);
+    } else if (c.status !== 'accepted' || !c.in_list) {
+      actions.push(`<button type="button" class="btn btn-primary btn-xs" data-botact="accept" data-botuid="${escapeHtml(c.uid)}" title="加入「群里其他机器人 QQ」：它的话照常看得到并标〔机器人〕，但不算在叫哈基米，也不进记忆">是机器人</button>`);
+    }
+    if (c.status !== 'rejected') {
+      actions.push(`<button type="button" class="btn btn-secondary btn-xs" data-botact="reject" data-botuid="${escapeHtml(c.uid)}" title="标成真人：从名单移除，旁观者再提名也不会再提醒">不是机器人</button>`);
+    }
+    if (c.status !== 'pending') {
+      actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-botact="reset" data-botuid="${escapeHtml(c.uid)}" title="撤回决定，回到待确认（也会从名单移除）">撤回</button>`);
+    }
+    return `
+      <div class="row-between wrap" style="padding:10px 12px;border-radius:8px;background:var(--bg-elevated);gap:10px;${c.status === 'rejected' ? 'opacity:.7;' : ''}">
+        <div class="flex-1 stack-xs" style="min-width:220px;">
+          <div class="row-sm wrap text-xs text-muted">
+            <span class="font-semibold">${escapeHtml(c.name || c.uid)}</span>
+            <span class="mono">${escapeHtml(c.uid)}</span>
+            ${statusBadge}
+            ${c.in_list ? '<span class="badge badge-sm badge-violet">在名单里</span>' : ''}
+            ${c.chat_label ? `<span>${escapeHtml(c.chat_label)}</span>` : ''}
+            ${c.status === 'pending' && !c.decided_by && autoAfter > 0
+              ? `<span title="每批整理最多算一次">提名 ${escapeHtml(String(c.seen))}/${autoAfter} 次自动加入</span>`
+              : (c.seen > 1 ? `<span title="旁观者在不同窗口里又提名了它">提名 ×${escapeHtml(String(c.seen))}</span>` : '')}
+          </div>
+          ${c.reason ? `<div class="text-sm">${escapeHtml(c.reason)}</div>` : ''}
+          ${c.quote ? `<div class="text-xs text-secondary">“${escapeHtml(c.quote)}”${source ? `〔${source}${c.msg_id ? ` #${escapeHtml(c.msg_id)}` : ''}〕` : ''}</div>` : ''}
+        </div>
+        <div class="row-sm">${actions.join('')}</div>
+      </div>`;
+  }
+
+  function renderPeerBotsDetail(pane) {
+    if (!gsBots) {
+      pane.innerHTML = `<div style="padding:18px;"><div class="loading-skeleton" style="height:220px;border-radius:10px;"></div></div>`;
+      return;
+    }
+    const cands = Array.isArray(gsBots.candidates) ? gsBots.candidates : [];
+    const pending = cands.filter((c) => c.status === 'pending' && !c.in_list);
+    const autoAdded = cands.filter((c) => c.auto && c.status === 'accepted');
+    const decided = cands.filter((c) => !(c.status === 'pending' && !c.in_list) && !(c.auto && c.status === 'accepted'));
+    const autoAfter = Number(gsBots.auto_after || 0);
+    const listed = Array.isArray(gsBots.listed) ? gsBots.listed : [];
+    const warnings = [];
+    if (gsBots.curator_enabled === false) warnings.push('后台旁观者已关闭（GROUP_STATE_CURATOR=0），不会有新提名。');
+    else if (gsBots.nominate_enabled === false) warnings.push('提名其他机器人已关闭（PEER_BOT_NOMINATE=0），不会有新提名。');
+    pane.innerHTML = `
+      <div class="pane-scroll" style="padding:16px;">
+        <div class="stack-md">
+          ${warnings.length ? `<div class="alert-banner alert-warning"><span class="text-sm">${warnings.map(escapeHtml).join('<br>')}</span><button type="button" class="btn btn-secondary btn-sm" id="mem-bots-goto-cfg">去设置</button></div>` : ''}
+          <div class="text-sm text-secondary">旁观者在整理记忆时，会顺便提名群里别的 AI 机器人（它自称 AI、有人说是自己部署的等），附上原话。${autoAfter > 0
+            ? `同一个号被提名满 <b>${autoAfter}</b> 次会自动加入名单（每批整理最多算一次）；没满之前你也可以先点「是机器人」。`
+            : '现在不自动加入，你点「是机器人」后才加入名单。'}进了名单的号：它的话照常看得到并标〔机器人〕，但永远不算在叫哈基米，也不进记忆。你处理过的号不会再被自动改，点错了随时可以撤回。</div>
+          ${autoAdded.length ? `
+          <div class="card">
+            <div class="card-header row-between"><h3 class="card-title">自动加入的，看一眼 (${autoAdded.length})</h3><span class="text-xs text-muted">已经生效；不对就点「不是机器人」</span></div>
+            <div class="card-body stack-sm">${autoAdded.map(peerBotRow).join('')}</div>
+          </div>` : ''}
+          <div class="card">
+            <div class="card-header row-between"><h3 class="card-title">${autoAfter > 0 ? '提名中' : '待确认'} (${pending.length})</h3>${gsBotsLoading ? '<span class="text-xs text-muted">加载中…</span>' : ''}</div>
+            <div class="card-body stack-sm">${pending.length ? pending.map(peerBotRow).join('') : '<div class="text-sm text-muted">暂时没有新的提名</div>'}</div>
+          </div>
+          <div class="card">
+            <div class="card-header row-between">
+              <h3 class="card-title">当前名单 PEER_BOT_QQ_IDS (${listed.length})</h3>
+              <button type="button" class="btn btn-ghost btn-xs" id="mem-bots-goto-identity">手动编辑 →</button>
+            </div>
+            <div class="card-body">
+              ${listed.length ? `<div class="row-sm wrap">${listed.map((b) => `<span class="badge badge-violet" title="${b.auto ? '被提名够次数自动加入的' : (b.nominated ? '旁观者提名、你确认的' : '手动填的')}">${escapeHtml(b.name || b.uid)} <span class="mono">${escapeHtml(b.uid)}</span></span>`).join('')}</div>` : '<div class="text-sm text-muted">名单是空的</div>'}
+            </div>
+          </div>
+          ${decided.length ? `
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">已处理 (${decided.length})</h3></div>
+            <div class="card-body stack-sm">${decided.map(peerBotRow).join('')}</div>
+          </div>` : ''}
+        </div>
+      </div>`;
+    pane.querySelector('#mem-bots-goto-cfg')?.addEventListener('click', () => ctx.navigate('settings', { tab: 'memory_cfg' }));
+    pane.querySelector('#mem-bots-goto-identity')?.addEventListener('click', () => ctx.navigate('settings', { tab: 'system' }));
+    pane.querySelectorAll('[data-botact]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (gsBusy) return;
+        const uid = b.dataset.botuid;
+        const act = b.dataset.botact;
+        const c = cands.find((x) => x.uid === uid);
+        if (act === 'accept' && !(c?.auto && c?.status === 'accepted') && !confirm(`确认把 ${c?.name || uid}（${uid}）标成机器人？\n之后 TA 的话不会再触发哈基米，也不会进记忆。`)) return;
+        gsBusy = `bot:${uid}`;
+        pane.querySelectorAll('[data-botact]').forEach((x) => { x.disabled = true; });
+        try {
+          await apiPost(`/api/memories/gstate/bots/${encodeURIComponent(uid)}`, { action: act, name: c?.name || '' });
+          const autoOk = act === 'accept' && c?.auto && c?.status === 'accepted';
+          showToast(autoOk ? '已确认' : ({ accept: '已加入机器人名单（立即生效）', reject: '已标成真人，已移出名单', reset: '已撤回，移出名单' }[act] || '已更新'), 'success');
+        } catch (err) {
+          showToast(`操作失败：${err.message}`, 'error');
+        } finally {
+          gsBusy = '';
+          await loadPeerBots();
+          loadUsersList({ keepSelection: true });
+        }
+      });
+    });
+  }
+
+  async function loadPeerBots() {
+    const seq = ++gsBotsSeq;
+    gsBotsLoading = true;
+    try {
+      const data = await apiGet('/api/memories/gstate/bots');
+      if (destroyed || seq !== gsBotsSeq) return;
+      gsBots = data;
+    } catch (err) {
+      if (!destroyed && seq === gsBotsSeq) showToast(`加载机器人提名失败：${err.message}`, 'error');
+    } finally {
+      if (seq === gsBotsSeq) {
+        gsBotsLoading = false;
+        if (!destroyed && topTab === 'gstate') {
+          renderGroupStateChats();
+          if (gsChatKey === GS_BOTS_KEY) renderGroupStateDetail();
+        }
+      }
+    }
+  }
+
+  async function loadGroupStateOps() {
+    const seq = ++gsOpsSeq;
+    gsOpsLoading = true;
+    if (topTab === 'gstate' && gsView === 'ops') renderGroupStateDetail();
+    try {
+      const data = await apiGet(`/api/memories/gstate/ops?${new URLSearchParams({ chat_key: gsChatKey, limit: '60' }).toString()}`);
+      if (destroyed || seq !== gsOpsSeq) return;
+      gsOps = data;
+    } catch (err) {
+      if (!destroyed && seq === gsOpsSeq) showToast(`加载改动日志失败：${err.message}`, 'error');
+    } finally {
+      if (seq === gsOpsSeq) {
+        gsOpsLoading = false;
+        if (!destroyed && topTab === 'gstate' && gsView === 'ops') renderGroupStateDetail();
+      }
+    }
+  }
+
   // ---------- Tab 5: Tombstones ----------
   function renderTombstonesTab(body) {
     if (loadingTombstones) {
@@ -1787,6 +2561,7 @@ export async function mount(container, ctx) {
     if (!body) return;
     if (topTab === 'users') renderUsersTab(body);
     else if (topTab === 'groups') renderGroupsTab(body);
+    else if (topTab === 'gstate') renderGroupStateTab(body);
     else if (topTab === 'conflicts') renderConflictsTab(body);
     else if (topTab === 'dlq') renderDlqTab(body);
     else if (topTab === 'tombstones') renderTombstonesTab(body);
@@ -1919,6 +2694,7 @@ export async function mount(container, ctx) {
   if (topTab !== 'users') renderBody();
   await loadUsersList({ keepSelection: true });
   if (topTab === 'groups') await loadGroupsList();
+  else if (topTab === 'gstate') await Promise.all([loadGroupState(), loadPeerBots()]);
   else if (topTab === 'conflicts') await loadConflicts();
   else if (topTab === 'dlq') await loadDlq();
   else if (topTab === 'tombstones') await loadTombstones();
@@ -1928,12 +2704,14 @@ export async function mount(container, ctx) {
       destroyed = true;
       container.removeEventListener('error', onAvatarError, true);
       if (searchDebounce) clearTimeout(searchDebounce);
+      if (gsSearchDebounce) clearTimeout(gsSearchDebounce);
       document.removeEventListener('keydown', onKeyDown);
     },
     async refresh() {
       await loadUsersList({ keepSelection: true });
       if (topTab === 'users' && userDetail && !loadingUser) await selectUser(selectedUid);
       if (topTab === 'groups') await loadGroupsList();
+      if (topTab === 'gstate') await Promise.all([loadGroupState(), loadPeerBots()]);
       if (topTab === 'conflicts') await loadConflicts();
       if (topTab === 'dlq') await loadDlq();
       if (topTab === 'tombstones') await loadTombstones();

@@ -234,6 +234,27 @@ class TestMessageStorePrimitives(unittest.TestCase):
             4,  # u3, u4, u5, bot_ok (polluted_bot excluded)
         )
 
+    def test_withdrawn_or_hidden_messages_never_reach_turn_context(self):
+        import chat_history as _ch
+        ck = "g:9003"
+        base_ts = 1_700_002_000
+        _store_msgs.upsert_messages(
+            [
+                {"chat_key": ck, "message_id": f"m{i}", "ts": base_ts + i, "user_id": "10001", "is_bot": 0, "text": f"罐头 {i}"}
+                for i in range(1, 5)
+            ],
+            db_path=self.rt_db,
+        )
+        _ch.mark_message_recalled(ck, "m2", base_ts + 10, db_path=self.rt_db)
+        _ch.mark_message_recalled("g:other", "m3", base_ts + 10, db_path=self.rt_db)   # other chat: no effect here
+        want = ["m1", "m3", "m4"]
+        self.assertEqual([r["message_id"] for r in _store_msgs.get_after(ck, 0, db_path=self.rt_db)], want)
+        self.assertEqual([r["message_id"] for r in _store_msgs.get_recent(ck, db_path=self.rt_db)], want)
+        self.assertEqual([r["message_id"] for r in _store_msgs.get_after_row_id(ck, 0, db_path=self.rt_db)], want)
+        self.assertNotIn("m2", [r["message_id"] for r in _store_msgs.search_fts(ck, "罐头", db_path=self.rt_db)])
+        self.assertIsNone(_store_msgs.get_by_message_id(ck, "m2", db_path=self.rt_db))
+        self.assertIsNotNone(_store_msgs.get_by_message_id(ck, "m3", db_path=self.rt_db))
+
     def test_get_recent_images_respects_reset_cutoff_and_until_ts(self):
         ck = "g:9003"
         t0 = 1_700_002_000
@@ -875,9 +896,10 @@ class TestMultiBubbleOutboundSyncAndAsync(unittest.TestCase):
 
     def test_bubble_send_failure_drops_only_failed_bubble_and_continues(self):
         raw = "<reply>\n[[QQ:reply msg_id=101]]第一条\n[[QQ:split]]\n[[QQ:reply msg_id=102]]第二条\n</reply>"
+        # send #0 = quoted attempt, send #1 = the one unquoted retry; both rejected -> bubble dropped
         for mode, res, napcat, _eng, _sleeps, on_sent_ev, logs in self._run_both_modes(
             {
-                "napcat_kwargs": {"fail_send_indices": {0}},
+                "napcat_kwargs": {"fail_send_indices": {0, 1}},
                 "call_kwargs": dict(
                     raw_reply=raw,
                     chat_key="g:50007",
@@ -902,6 +924,36 @@ class TestMultiBubbleOutboundSyncAndAsync(unittest.TestCase):
                 self.assertTrue(res["bubbles"][1]["sent"])
                 self.assertTrue(any("bubble_drop idx=0" in ln and "reason=send_failed" in ln for ln in logs))
                 self.assertEqual([(t, k) for _, t, k, _ in on_sent_ev], [("第二条", "text")])
+
+    def test_rejected_quoted_bubble_is_retried_once_without_quote(self):
+        raw = "<reply>\n[[QQ:reply msg_id=101]]第一条\n[[QQ:split]]\n[[QQ:reply msg_id=102]]第二条\n</reply>"
+        for mode, res, napcat, _eng, _sleeps, on_sent_ev, _logs in self._run_both_modes(
+            {
+                "napcat_kwargs": {"fail_send_indices": {0}},
+                "call_kwargs": dict(
+                    raw_reply=raw,
+                    chat_key="g:50007",
+                    is_group=True,
+                    group_id="50007",
+                    user_id="70002",
+                    batch_msg_ids=["101", "102"],
+                    batch_distinct_senders=2,
+                    bubble_gap_ms=0,
+                ),
+            }
+        ):
+            with self.subTest(mode=mode):
+                self.assertTrue(res["sent"])
+                self.assertEqual(len(res["message_ids"]), 2)
+                self.assertTrue(res["bubbles"][0]["sent"])
+                self.assertTrue(res["bubbles"][1]["sent"])
+                sends = [p for ep, p in napcat.calls if ep == "send_group_msg"]
+                self.assertEqual(len(sends), 3)
+                first, retry = sends[0]["message"], sends[1]["message"]
+                has_reply = lambda m: any(isinstance(seg, dict) and seg.get("type") == "reply" for seg in (m if isinstance(m, list) else []))
+                self.assertTrue(has_reply(first))
+                self.assertFalse(has_reply(retry))
+                self.assertEqual([t for _, t, _k, _ in on_sent_ev], ["第一条", "第二条"])
 
     def test_on_sent_records_media_ids_and_async_cancel_stops_remaining_bubbles(self):
         # 1. Media ID callback via _record_media_ids

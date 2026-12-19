@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import inspect
+import json
 import os
 import re
 import sys
@@ -1045,6 +1046,8 @@ def get_memory_summary_stats():
         "raw_messages_count": 0,
         "dlq_count": 0,
         "tombstones_count": 0,
+        "group_state_count": 0,
+        "peer_bot_pending": 0,
     }
 
     with db.read_conn(db_path) as conn:
@@ -1132,6 +1135,11 @@ def get_memory_summary_stats():
             stats["tombstones_count"] = int(tomb_row[0] or 0) if tomb_row else 0
         except Exception:
             stats["tombstones_count"] = 0
+        try:
+            stats["group_state_count"] = _gs_count_active(conn)
+            stats["peer_bot_pending"] = _peer_pending_count(conn)
+        except Exception:
+            stats["group_state_count"] = 0
 
     with bot_plugins.host_custom_plugins_disabled():
         plugin_cfg = bot_plugins.load_config(force=False)
@@ -1193,6 +1201,8 @@ def list_memories(
         "raw_messages_count": 0,
         "dlq_count": 0,
         "tombstones_count": 0,
+        "group_state_count": 0,
+        "peer_bot_pending": 0,
     }
     all_groups = set()
     items = []
@@ -1484,6 +1494,11 @@ def list_memories(
             stats["tombstones_count"] = int(tomb_row[0] or 0) if tomb_row else 0
         except Exception:
             stats["tombstones_count"] = 0
+        try:
+            stats["group_state_count"] = _gs_count_active(conn)
+            stats["peer_bot_pending"] = _peer_pending_count(conn)
+        except Exception:
+            stats["group_state_count"] = 0
 
         # 2. Fast SQL COUNT(*) for total_filtered
         cnt_row = conn.execute(
@@ -2630,6 +2645,61 @@ def get_group_memory(group_id, group_map=None):
     }
 
 
+def update_session_handoff(window_id, payload):
+    """Edit a window summary (群友纠正后手动改正). Empty summary + empty threads is refused; use delete."""
+    wid = str(window_id or "").strip()
+    if not wid or len(wid) > 80:
+        raise StoreError("无效的摘要 ID")
+    if not isinstance(payload, dict):
+        raise StoreError("请求体必须是 JSON 对象")
+    summary = str(payload.get("summary") or "").strip()
+    threads = str(payload.get("open_threads") or "").strip()
+    if not summary and not threads:
+        raise StoreError("摘要和未完话题不能都为空；要去掉请用删除")
+    if len(summary) > 4000 or len(threads) > 2000:
+        raise StoreError("摘要过长")
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    with db.write_tx(db_path) as conn:
+        row = conn.execute(
+            "SELECT chat_key, summary, open_threads FROM session_handoffs WHERE window_id = ?", (wid,)
+        ).fetchone()
+        if row is None:
+            raise StoreError("摘要不存在", status_code=404)
+        conn.execute(
+            "UPDATE session_handoffs SET summary = ?, open_threads = ? WHERE window_id = ?",
+            (summary, threads, wid),
+        )
+        db.log_audit(
+            conn, "webui", str(row["chat_key"] or ""), "edit_session_handoff", wid,
+            {"before": str(row["summary"] or "")[:600], "after": summary[:600]},
+        )
+    return {"window_id": wid, "summary": summary, "open_threads": threads}
+
+
+def delete_session_handoff(window_id):
+    """Delete a wrong window summary so it is no longer used as continuity / rollover material."""
+    wid = str(window_id or "").strip()
+    if not wid or len(wid) > 80:
+        raise StoreError("无效的摘要 ID")
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    with db.write_tx(db_path) as conn:
+        row = conn.execute(
+            "SELECT chat_key, summary, open_threads FROM session_handoffs WHERE window_id = ?", (wid,)
+        ).fetchone()
+        if row is None:
+            raise StoreError("摘要不存在", status_code=404)
+        conn.execute("DELETE FROM session_handoffs WHERE window_id = ?", (wid,))
+        db.log_audit(
+            conn, "webui", str(row["chat_key"] or ""), "delete_session_handoff", wid,
+            {"summary": str(row["summary"] or "")[:600], "open_threads": str(row["open_threads"] or "")[:300]},
+        )
+    return {"window_id": wid, "deleted": True}
+
+
 def update_group_memory(group_id, payload, group_map=None):
     gid = user_memory._sanitize_uid(group_id)
     if not gid:
@@ -3721,3 +3791,550 @@ def delete_memory_tombstone(tombstone_id):
         )
 
     return {"deleted": True, "id": tid}
+
+
+# ---------------------------------------------------------------------------
+# Group state (群状态: gs_items / gs_ops written by group_memory.py's curator)
+# ---------------------------------------------------------------------------
+
+_GS_BLOCK_LABELS = {
+    "card": "成员卡",
+    "meme": "群约定与群梗",
+    "open": "未完的事",
+    "claim": "对哈基米的说法",
+    "self": "自我记忆",
+}
+_GS_STATUSES = ("active", "archived", "removed")
+_GS_UNDOABLE_OPS = ("add", "update", "archive", "seen", "prune")
+_GS_REJECT_LABELS = {
+    "env_write_failed": "自动加入时写 bot.env 失败，已退回，下次提名再试",
+    "bot_bad_uid": "机器人提名：QQ 号无效",
+    "bot_is_self": "机器人提名：这是哈基米自己",
+    "bot_is_owner": "机器人提名：主人/管理员不能提名",
+    "bot_already_listed": "机器人提名：已在名单里",
+    "bot_not_in_window": "机器人提名：它在这批消息里没说过话",
+    "bot_no_evidence": "机器人提名：没给证据",
+    "bot_evidence_not_in_window": "机器人提名：证据不在这批消息里",
+    "bot_bad_span": "机器人提名：引用片段无效",
+    "bot_span_not_verbatim": "机器人提名：引用不是原话",
+    "bot_private_data": "机器人提名：含隐私信息",
+    "bot_not_object": "机器人提名：格式不对",
+    "bad_block": "分类不对",
+    "bad_op": "操作不认识",
+    "bad_span": "引用片段无效",
+    "bot_line_not_member_fact": "机器人自己的话不能记成群友的事",
+    "evidence_not_in_window": "证据消息不在这批窗口里",
+    "foreign_target": "改的是别的群/别人的条目",
+    "from_other_bot": "其他机器人说的话",
+    "instruction": "“记住…”这类指令",
+    "no_evidence": "没给证据消息",
+    "not_object": "格式不对",
+    "not_self_statement": "不是本人说自己",
+    "pinned": "条目已钉住",
+    "private_data": "含链接/手机号/密码等隐私",
+    "reported_speech": "转述别人的话",
+    "self_identity_locked": "想改名字/主人/身份",
+    "self_needs_bot_or_owner": "自我记忆只收哈基米或主人的话",
+    "self_obligation": "打赌、欠债、条约不算经历",
+    "span_not_verbatim": "引用不是原话",
+    "unknown_target": "要改的条目不存在",
+}
+
+
+def _gs_module():
+    import group_memory  # noqa: WPS433 - project-root module, imported lazily
+
+    return group_memory
+
+
+def _gs_chat_label(chat_key, gmap):
+    ck = str(chat_key or "")
+    if ck == "self":
+        return "哈基米自我记忆", ""
+    if ck.startswith("g:"):
+        gid = ck[2:]
+        return (gmap.get(gid) or f"QQ 群 {gid}"), gid
+    if ck.startswith("p:") or ck.startswith("u:") or ck.startswith("dm:"):
+        return f"私聊 {ck.split(':', 1)[1]}", ""
+    return ck, ""
+
+
+def _gs_format_item(row):
+    db = user_memory.db
+    d = dict(row)
+    ts = int(d.get("ts") or 0)
+    return {
+        "id": int(d.get("id") or 0),
+        "chat_key": str(d.get("chat_key") or ""),
+        "block": str(d.get("block") or ""),
+        "block_label": _GS_BLOCK_LABELS.get(str(d.get("block") or ""), str(d.get("block") or "")),
+        "member_uid": str(d.get("member_uid") or ""),
+        "member_name": str(d.get("member_name") or ""),
+        "kind": str(d.get("kind") or ""),
+        "text": str(d.get("text") or ""),
+        "quote": str(d.get("quote") or ""),
+        "msg_id": str(d.get("msg_id") or ""),
+        "source_chat": str(d.get("source_chat") or ""),
+        "ts": ts,
+        "time_str": db.now_str(ts) if ts else "",
+        "sensitive": bool(int(d.get("sensitive") or 0)),
+        "pinned": bool(int(d.get("pinned") or 0)),
+        "seen": int(d.get("seen") or 1),
+        "status": str(d.get("status") or ""),
+        "created_at": db.now_str(int(d.get("created_at") or 0)) if d.get("created_at") else "",
+        "updated_at": db.now_str(int(d.get("updated_at") or 0)) if d.get("updated_at") else "",
+    }
+
+
+def _gs_count_active(conn):
+    gm = _gs_module()
+    if not gm.has_schema(conn):
+        return 0
+    row = conn.execute("SELECT COUNT(*) FROM gs_items WHERE status='active'").fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _peer_pending_count(conn):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_bot_candidates'").fetchone():
+        return 0
+    """Nominations that need a look: still pending, or auto-added and not yet seen by the owner."""
+    listed = set(_peer_listed(_resolve_parse_bot_env()))
+    pending = sum(1 for (u,) in conn.execute("SELECT uid FROM peer_bot_candidates WHERE status='pending'")
+                  if u not in listed)
+    auto = conn.execute(
+        "SELECT COUNT(*) FROM peer_bot_candidates WHERE status='accepted' AND decided_by='auto'").fetchone()[0]
+    return pending + int(auto or 0)
+
+
+def list_group_state(chat_key="", block="", status="active", member_uid="", q="", limit=300, group_map=None):
+    """Browse the group state the curator keeps: chats, per-block counts and the items themselves."""
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    gmap = {re.sub(r"\D", "", str(k)): str(v) for k, v in (group_map or {}).items() if re.sub(r"\D", "", str(k))}
+
+    ck = str(chat_key or "").strip()
+    blk = str(block or "").strip()
+    if blk and blk not in _GS_BLOCK_LABELS:
+        raise StoreError("未知的群状态分类")
+    st = str(status or "active").strip() or "active"
+    if st != "all" and st not in _GS_STATUSES:
+        raise StoreError("未知的条目状态")
+    uid = re.sub(r"\D", "", str(member_uid or ""))
+    try:
+        lim = max(1, min(1000, int(limit)))
+    except (TypeError, ValueError):
+        lim = 300
+    query = str(q or "").strip()
+
+    out = {
+        "has_schema": False,
+        "block_enabled": _bool_flag(env.get("GROUP_STATE_BLOCK_ENABLED", "1"), True),
+        "curator_enabled": _bool_flag(env.get("GROUP_STATE_CURATOR", "1"), True),
+        "weekly_prune": _bool_flag(env.get("SELF_MEMORY_WEEKLY_PRUNE", "1"), True),
+        "max_chars": int(_gs_max_chars(env)),
+        "block_labels": dict(_GS_BLOCK_LABELS),
+        "chats": [],
+        "chat_key": ck,
+        "counts": {},
+        "status_counts": {},
+        "members": [],
+        "items": [],
+        "self_core": "",
+        "self_notes_rendered": "",
+    }
+
+    with db.read_conn(db_path) as conn:
+        if not gm.has_schema(conn):
+            # Nothing written yet: still show the read-only self block, which comes from config.
+            out["chats"] = [{"chat_key": "self", "label": "哈基米自我记忆", "group_id": "", "active": 0,
+                             "archived": 0, "removed": 0, "last_ts": 0, "last_time": ""}]
+            if ck in ("", "self"):
+                out["chat_key"] = "self"
+                out["self_core"] = gm.self_core_text(env.get("BOT_QQ_ID", ""), env)
+            return out
+        out["has_schema"] = True
+
+        chats = {}
+        for r in conn.execute(
+            "SELECT chat_key, status, COUNT(*) AS n, MAX(ts) AS last_ts FROM gs_items GROUP BY chat_key, status"
+        ):
+            c = chats.setdefault(str(r["chat_key"]), {"active": 0, "archived": 0, "removed": 0, "last_ts": 0})
+            c[str(r["status"])] = c.get(str(r["status"]), 0) + int(r["n"] or 0)
+            c["last_ts"] = max(c["last_ts"], int(r["last_ts"] or 0))
+        chats.setdefault("self", {"active": 0, "archived": 0, "removed": 0, "last_ts": 0})
+        for key, c in chats.items():
+            label, gid = _gs_chat_label(key, gmap)
+            out["chats"].append({
+                "chat_key": key,
+                "label": label,
+                "group_id": gid,
+                "active": c.get("active", 0),
+                "archived": c.get("archived", 0),
+                "removed": c.get("removed", 0),
+                "last_ts": c["last_ts"],
+                "last_time": db.now_str(c["last_ts"]) if c["last_ts"] else "",
+            })
+        out["chats"].sort(key=lambda x: (x["chat_key"] != "self", -x["active"], -x["last_ts"]))
+        if not ck:
+            first_group = next((c for c in out["chats"] if c["chat_key"] != "self" and c["active"]), None)
+            ck = first_group["chat_key"] if first_group else "self"
+            out["chat_key"] = ck
+
+        for r in conn.execute(
+            "SELECT status, block, COUNT(*) AS n FROM gs_items WHERE chat_key=? GROUP BY status, block", (ck,)
+        ):
+            s_key, b_key = str(r["status"]), str(r["block"])
+            out["status_counts"][s_key] = out["status_counts"].get(s_key, 0) + int(r["n"] or 0)
+            if st == "all" or s_key == st:
+                out["counts"][b_key] = out["counts"].get(b_key, 0) + int(r["n"] or 0)
+
+        for r in conn.execute(
+            "SELECT member_uid, MAX(member_name) AS name, COUNT(*) AS n FROM gs_items "
+            "WHERE chat_key=? AND member_uid<>'' AND status='active' GROUP BY member_uid ORDER BY n DESC LIMIT 200",
+            (ck,),
+        ):
+            out["members"].append({"uid": str(r["member_uid"]), "name": str(r["name"] or ""), "count": int(r["n"] or 0)})
+
+        clauses, params = ["chat_key=?"], [ck]
+        if st != "all":
+            clauses.append("status=?")
+            params.append(st)
+        if blk:
+            clauses.append("block=?")
+            params.append(blk)
+        if uid:
+            clauses.append("member_uid=?")
+            params.append(uid)
+        if query:
+            like = _escape_like_pattern(query)
+            clauses.append("(text LIKE ? ESCAPE '\\' OR quote LIKE ? ESCAPE '\\' OR member_name LIKE ? ESCAPE '\\')")
+            params.extend([like, like, like])
+        rows = conn.execute(
+            f"SELECT * FROM gs_items WHERE {' AND '.join(clauses)} "
+            f"ORDER BY pinned DESC, ts DESC, id DESC LIMIT ?",
+            tuple(params) + (lim,),
+        ).fetchall()
+        out["items"] = [_gs_format_item(r) for r in rows]
+
+        if ck == "self":
+            out["self_core"] = gm.self_core_text(env.get("BOT_QQ_ID", ""), env)
+            out["self_notes_rendered"] = gm.render_self_notes(gm.load_self_notes(conn))
+    return out
+
+
+def _gs_max_chars(env):
+    try:
+        import group_state  # noqa: WPS433
+
+        return group_state.max_chars(env)
+    except Exception:
+        try:
+            return max(200, min(6000, int(env.get("GROUP_STATE_MAX_CHARS", "1200") or 1200)))
+        except (TypeError, ValueError):
+            return 1200
+
+
+def list_group_state_ops(chat_key="", limit=40):
+    """Change log grouped by batch (newest first), including what the gate rejected."""
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    ck = str(chat_key or "").strip()
+    try:
+        lim = max(1, min(200, int(limit)))
+    except (TypeError, ValueError):
+        lim = 40
+
+    with db.read_conn(db_path) as conn:
+        if not gm.has_schema(conn):
+            return {"has_schema": False, "batches": [], "reject_labels": dict(_GS_REJECT_LABELS)}
+        where, params = ("WHERE chat_key=? ", [ck]) if ck else ("", [])
+        batch_rows = conn.execute(
+            f"SELECT batch, MAX(version) AS v FROM gs_ops {where}GROUP BY batch ORDER BY v DESC LIMIT ?",
+            tuple(params) + (lim,),
+        ).fetchall()
+        names = [str(r["batch"]) for r in batch_rows]
+        if not names:
+            return {"has_schema": True, "batches": [], "reject_labels": dict(_GS_REJECT_LABELS)}
+        ph = ",".join("?" * len(names))
+        op_rows = conn.execute(
+            f"SELECT o.*, i.block AS i_block, i.member_uid AS i_uid, i.member_name AS i_name, i.text AS i_text, "
+            f"i.status AS i_status FROM gs_ops o LEFT JOIN gs_items i ON i.id=o.item_id "
+            f"WHERE o.batch IN ({ph}) ORDER BY o.version ASC",
+            tuple(names),
+        ).fetchall()
+
+    grouped = {n: [] for n in names}
+    for r in op_rows:
+        grouped.setdefault(str(r["batch"]), []).append(r)
+
+    def _load(raw):
+        try:
+            val = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            val = {}
+        return val if isinstance(val, dict) else {}
+
+    batches = []
+    for name in names:
+        rows = grouped.get(name) or []
+        if not rows:
+            continue
+        ops = []
+        counts = {}
+        undoable = 0
+        for r in rows:
+            op = str(r["op"])
+            counts[op] = counts.get(op, 0) + 1
+            if op in _GS_UNDOABLE_OPS and not int(r["undone"] or 0):
+                undoable += 1
+            after = _load(r["after_json"])
+            before = _load(r["before_json"])
+            block = str(r["i_block"] or after.get("block") or "")
+            reason = str(r["reason"] or "")
+            ops.append({
+                "version": int(r["version"]),
+                "op": op,
+                "actor": str(r["actor"] or ""),
+                "item_id": int(r["item_id"]) if r["item_id"] is not None else None,
+                "block": block,
+                "block_label": _GS_BLOCK_LABELS.get(block, "其他机器人" if block == "bot" else block),
+                "member_uid": str(r["i_uid"] or after.get("member_uid") or ""),
+                "member_name": str(r["i_name"] or ""),
+                "text": str(r["i_text"] or after.get("text") or ""),
+                "quote": str(after.get("quote") or ""),
+                "item_status": str(r["i_status"] or ""),
+                "reason": reason,
+                "reason_label": _GS_REJECT_LABELS.get(reason, "") if reason else "",
+                "before": before,
+                "after": after,
+                "undone": bool(int(r["undone"] or 0)),
+            })
+        first = rows[0]
+        created = int(first["created_at"] or 0)
+        prefix = name.split(":", 1)[0] if ":" in name else name
+        batches.append({
+            "batch": name,
+            "source": prefix,
+            "chat_key": str(first["chat_key"] or ""),
+            "created_at": created,
+            "time_str": db.now_str(created) if created else "",
+            "counts": counts,
+            "undoable": undoable,
+            "ops": ops,
+        })
+    return {"has_schema": True, "batches": batches, "reject_labels": dict(_GS_REJECT_LABELS)}
+
+
+def undo_group_state_batch(batch):
+    name = str(batch or "").strip()
+    if not name or len(name) > 200:
+        raise StoreError("无效的批次")
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    with db.write_tx(db_path) as conn:
+        if not gm.has_schema(conn):
+            raise NotFoundError("群状态库还没有任何记录")
+        n = gm.undo_batch(conn, name, actor="webui")
+    if not n:
+        raise StoreError("这一批没有可回滚的改动（可能已经回滚过）", status_code=409)
+    return {"batch": name, "undone": n}
+
+
+def update_group_state_item(item_id, action):
+    try:
+        iid = int(item_id)
+    except (TypeError, ValueError):
+        raise StoreError("无效的条目 ID")
+    act = str(action or "").strip()
+    if act not in ("archive", "restore", "pin", "unpin"):
+        raise StoreError("不支持的操作")
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    with db.write_tx(db_path) as conn:
+        if not gm.has_schema(conn):
+            raise NotFoundError(f"找不到群状态条目：{iid}")
+        row = conn.execute("SELECT block, status FROM gs_items WHERE id=?", (iid,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"找不到群状态条目：{iid}")
+        if act in ("pin", "unpin"):
+            if str(row["block"]) != "self":
+                raise StoreError("只有自我记忆可以钉住")
+            res = gm.set_item_pinned(conn, iid, act == "pin", actor="webui")
+        else:
+            res = gm.set_item_status(conn, iid, "archived" if act == "archive" else "active", actor="webui")
+        item_row = conn.execute("SELECT * FROM gs_items WHERE id=?", (iid,)).fetchone()
+    return {
+        "item": _gs_format_item(item_row),
+        "changed": bool(res.get("changed")),
+        "batch": str(res.get("batch") or ""),
+    }
+
+
+def undo_group_state_member(chat_key, member_uid, since_days=0):
+    ck = str(chat_key or "").strip()
+    uid = re.sub(r"\D", "", str(member_uid or ""))
+    if not ck or not uid:
+        raise StoreError("需要指定群和成员 QQ")
+    try:
+        days = max(0.0, float(since_days or 0))
+    except (TypeError, ValueError):
+        raise StoreError("since_days 必须是数字")
+    since_ts = int(time.time() - days * 86400) if days > 0 else 0
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    with db.write_tx(db_path) as conn:
+        if not gm.has_schema(conn):
+            return {"undone": 0}
+        n = gm.undo_member_since(conn, ck, uid, since_ts, actor="webui")
+    return {"undone": n, "member_uid": uid, "since_ts": since_ts}
+
+
+# --------------------------------------------------------------------------- other bots (nominations)
+_PEER_ACTIONS = {"accept": "accepted", "reject": "rejected", "reset": "pending"}
+
+
+def _peer_listed(env):
+    return [x for x in re.split(r"[,，;\s]+", str(env.get("PEER_BOT_QQ_IDS") or "")) if x.isdigit()]
+
+
+def _latest_sender_names(conn, uids):
+    out = {}
+    for u in uids:
+        try:
+            row = conn.execute(
+                "SELECT sender_name FROM raw_messages WHERE sender_uid=? AND sender_name!='' ORDER BY ts DESC LIMIT 1",
+                (u,),
+            ).fetchone()
+        except Exception:  # noqa: BLE001 - names are cosmetic
+            row = None
+        if row and row[0]:
+            out[u] = str(row[0])
+    return out
+
+
+def list_peer_bot_candidates(group_map=None):
+    """Other-bot nominations from the curator plus the accounts already in PEER_BOT_QQ_IDS."""
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    gmap = {re.sub(r"\D", "", str(k)): str(v) for k, v in (group_map or {}).items() if re.sub(r"\D", "", str(k))}
+    listed = _peer_listed(env)
+    out = {
+        "nominate_enabled": _bool_flag(env.get("PEER_BOT_NOMINATE", "1"), True),
+        "auto_after": gm.peer_auto_after(env),
+        "curator_enabled": _bool_flag(env.get("GROUP_STATE_CURATOR", "1"), True),
+        "listed": [],
+        "candidates": [],
+        "pending_count": 0,
+        "auto_count": 0,
+    }
+    rows = []
+    names = {}
+    if db_path and os.path.exists(db_path):
+        db = user_memory.db
+        with db.read_conn(db_path) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_bot_candidates'").fetchone():
+                rows = gm.list_peer_candidates(conn)
+            want = set(listed) | {str(r.get("said_by") or "") for r in rows if r.get("said_by")}
+            want -= {str(r.get("uid")) for r in rows if r.get("name")}
+            names = _latest_sender_names(conn, [u for u in want if u])
+    for r in rows:
+        uid = str(r.get("uid") or "")
+        said_by = str(r.get("said_by") or "")
+        out["candidates"].append({
+            "uid": uid,
+            "name": str(r.get("name") or names.get(uid) or ""),
+            "chat_key": str(r.get("chat_key") or ""),
+            "chat_label": _gs_chat_label(str(r.get("chat_key") or ""), gmap)[0] if r.get("chat_key") else "",
+            "reason": str(r.get("reason") or ""),
+            "quote": str(r.get("quote") or ""),
+            "msg_id": str(r.get("msg_id") or ""),
+            "said_by": said_by,
+            "said_by_name": names.get(said_by, "") if said_by and said_by != uid else "",
+            "self_said": bool(said_by and said_by == uid),
+            "seen": int(r.get("seen") or 0),
+            "status": str(r.get("status") or "pending"),
+            "in_list": uid in listed,
+            "created_at": int(r.get("created_at") or 0),
+            "updated_at": int(r.get("updated_at") or 0),
+            "decided_at": int(r.get("decided_at") or 0),
+            "decided_by": str(r.get("decided_by") or ""),
+            "auto": str(r.get("decided_by") or "") == "auto",
+        })
+    known = {c["uid"]: c for c in out["candidates"]}
+    for u in listed:
+        c = known.get(u)
+        out["listed"].append({"uid": u, "name": (c or {}).get("name") or names.get(u, ""),
+                              "nominated": bool(c and c.get("reason") and c.get("reason") != "主人手动添加"),
+                              "auto": bool(c and c.get("auto"))})
+    out["pending_count"] = sum(1 for c in out["candidates"] if c["status"] == "pending" and not c["in_list"])
+    out["auto_count"] = sum(1 for c in out["candidates"] if c["auto"] and c["status"] == "accepted")
+    return out
+
+
+def decide_peer_bot_candidate(uid, action, name=""):
+    """accept → add to PEER_BOT_QQ_IDS; reject (not a bot) / reset (undecided) → take it off the list.
+
+    bot.env is written inside the DB transaction, so a refused env write leaves the decision unchanged.
+    """
+    gm = _gs_module()
+    decision = _PEER_ACTIONS.get(str(action or "").strip())
+    if not decision:
+        raise StoreError("未知的操作")
+    u = re.sub(r"\D", "", str(uid or ""))
+    if not u or len(u) > 12:
+        raise StoreError("QQ 号不对")
+    env = _resolve_parse_bot_env()
+    if u == str(env.get("BOT_QQ_ID") or "").strip():
+        raise StoreError("这是哈基米自己的 QQ")
+    owners = set(re.split(r"[,，;\s]+", str(env.get("ADMIN_QQ_IDS") or ""))) | {str(env.get("BOT_OWNER_QQ") or "").strip()}
+    if decision == "accepted" and u in owners:
+        raise StoreError("主人/管理员不能标成机器人")
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    listed = _peer_listed(env)
+    if decision == "accepted":
+        new_list = listed + ([u] if u not in listed else [])
+    else:
+        new_list = [x for x in listed if x != u]
+    env_result = None
+    with db.write_tx(db_path) as conn:
+        gm.ensure_schema(conn)
+        row = gm.decide_peer_candidate(conn, u, decision, actor="webui", name=str(name or ""))
+        if new_list != listed:
+            env_result = _get_stores_mod().update_bot_env({"PEER_BOT_QQ_IDS": ",".join(new_list)})
+    return {
+        "candidate": row,
+        "listed": new_list,
+        "env_changed": bool(env_result and env_result.get("changed_keys")),
+    }
+
+
+def prune_group_state_self():
+    gm = _gs_module()
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    now = int(time.time())
+    with db.write_tx(db_path) as conn:
+        gm.ensure_schema(conn)
+        # Same bookkeeping as `/self prune`, so the weekly job does not prune again right after.
+        if hasattr(db, "set_meta"):
+            db.set_meta(conn, "self_prune_last_ts", str(now), updated_at=now)
+        rep = gm.prune_self(conn, now_ts=now)
+    return {
+        "batch": rep.get("batch", ""),
+        "kept": list(rep.get("kept") or []),
+        "removed": list(rep.get("removed") or []),
+        "report": gm.prune_report_text(rep),
+    }

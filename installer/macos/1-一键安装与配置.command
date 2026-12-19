@@ -237,6 +237,19 @@ else
     fi
   fi
 fi
+# 可选安装 jieba（聊天记录分词搜索；装不上时自动退回逐字匹配）
+if "$PY" -c "import jieba" >/dev/null 2>&1; then
+  ok "已检测到 jieba（聊天记录分词搜索）"
+else
+  info "正在安装可选组件 jieba（聊天记录分词搜索）..."
+  if "$PY" -m pip install --disable-pip-version-check --default-timeout=15 --quiet --use-pep517 "jieba==0.42.1" >/dev/null 2>&1 \
+    || "$PY" -m pip install --disable-pip-version-check --default-timeout=15 --quiet --use-pep517 \
+      -i https://pypi.tuna.tsinghua.edu.cn/simple "jieba==0.42.1" >/dev/null 2>&1; then
+    ok "jieba 安装完成"
+  else
+    warn "跳过 jieba 安装（可能处于离线环境）。不影响运行，查聊天记录会退回逐字匹配，联网后可重新运行本脚本补装。"
+  fi
+fi
 echo ""
 
 # -----------------------------------------------------------------------------

@@ -412,7 +412,9 @@ class TestWebUITokensAPI(IsolatedProjectMixin, unittest.TestCase):
         for p in self._patches:
             p.start()
 
-        self.srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
+        self.srv = webui_server.HajimiHTTPServer(
+            ("127.0.0.1", 0), webui_server.HajimiRequestHandler, require_auth=True
+        )
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()

@@ -20,6 +20,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tu
 
 from hakimi.infra import env as _env
 from hakimi.infra import permissions as _perm
+import call_detect as _call
 import repeat_chain as _rc
 
 from . import onebot as _onebot
@@ -368,6 +369,9 @@ class ChatTurnCoordinator:
 
         # Poke burst coalescing & group join welcome cooldown
         self._poke_counts: Dict[Tuple[str, str], Tuple[float, int]] = {}
+        # Other bots may wake us only within a small budget (see ``_decide_peer_bot``).
+        self._last_human_ts: Dict[str, float] = {}
+        self._peer_wake_log: Dict[str, List[Tuple[float, str]]] = {}
         self._join_last_ts: Dict[str, float] = {}
 
     def _evict_idle_state(self) -> None:
@@ -838,6 +842,9 @@ class ChatTurnCoordinator:
         soft_call_cues: Tuple[str, ...] = (),
         listening_cfg: Optional[Dict[str, Any]] = None,
         now: Optional[float] = None,
+        peer_bot_ids: Iterable[str] = (),
+        peer_bot_names: Tuple[str, ...] = (),
+        position_only: bool = True,
     ) -> Tuple[str, str]:
         """Decide how a group message should be handled:
         - ``("direct", reason)``: immediate mention / reply / name_wakeup / soft_call_wakeup
@@ -855,25 +862,47 @@ class ChatTurnCoordinator:
         if not is_meaningful:
             return "drop", "not_meaningful"
 
+        uid = str(user_id or "").strip()
+        gid = str(group_id or "").strip()
+        if uid in {str(x).strip() for x in peer_bot_ids if str(x or "").strip()}:
+            return self._decide_peer_bot(
+                gid, uid, addressed=(mentioned_bot or replied_to_bot), cfg=cfg,
+                now=float(time.time() if now is None else now),
+            )
+        self._last_human_ts[gid] = float(time.time() if now is None else now)
+
         if mentioned_bot:
             return "direct", "mention"
         if replied_to_bot:
             return "direct", "reply_to_bot"
 
         name_wake = bool(cfg.get("name_wakeup", True))
-        low = plain.lower()
-        if name_wake and plain and not mentioned_other:
-            for nm in bot_names:
-                n_clean = str(nm or "").strip().lower()
-                if n_clean and n_clean in low:
-                    return "direct", "name_wakeup"
-
         soft_wake = bool(cfg.get("soft_call_wakeup", True))
-        if soft_wake and soft_call_cues and plain and not mentioned_other:
-            for cue in soft_call_cues:
-                c_clean = str(cue or "").strip().lower()
-                if c_clean and c_clean in low:
+        low = plain.lower()
+        if position_only:
+            # A name counts only in calling position; other bots' names are masked first.
+            if plain and not mentioned_other and (name_wake or soft_wake):
+                level, _why = _call.name_call_level(
+                    plain,
+                    aliases=bot_names if name_wake else (),
+                    cues=soft_call_cues if soft_wake else (),
+                    mask_names=peer_bot_names,
+                )
+                if level == "call":
+                    return "direct", "name_wakeup"
+                if level == "soft":
                     return "direct", "soft_call_wakeup"
+        else:
+            if name_wake and plain and not mentioned_other:
+                for nm in bot_names:
+                    n_clean = str(nm or "").strip().lower()
+                    if n_clean and n_clean in low:
+                        return "direct", "name_wakeup"
+            if soft_wake and soft_call_cues and plain and not mentioned_other:
+                for cue in soft_call_cues:
+                    c_clean = str(cue or "").strip().lower()
+                    if c_clean and c_clean in low:
+                        return "direct", "soft_call_wakeup"
 
         # Non-@ message: check shared daily limit first
         _raw_daily = cfg.get("ambient_daily_limit")
@@ -899,6 +928,33 @@ class ChatTurnCoordinator:
 
         return "defer_ambient", "ambient_defer"
 
+    def _decide_peer_bot(
+        self, gid: str, uid: str, *, addressed: bool, cfg: Dict[str, Any], now: float,
+    ) -> Tuple[str, str]:
+        """Another bot wakes us only by @ / reply, within a budget, and never twice without a person between.
+
+        - ``peer_bot_wake_per_hour`` (0 = never, the old rule): group-wide cap on bot-woken turns.
+        - ``peer_bot_wake_cooldown_secs``: the same bot at most once per window.
+        - a person must have spoken in the group since our last bot-woken turn, so two bots can
+          trade at most one round each per human message.
+        """
+        if not addressed:
+            return "drop", "peer_bot"
+        per_hour = int(cfg.get("peer_bot_wake_per_hour", 2) or 0)
+        if per_hour <= 0:
+            return "drop", "peer_bot"
+        cooldown = float(cfg.get("peer_bot_wake_cooldown_secs", 900.0) or 0.0)
+        log = [x for x in self._peer_wake_log.get(gid, []) if now - x[0] < 3600.0]
+        self._peer_wake_log[gid] = log
+        if len(log) >= per_hour:
+            return "drop", "peer_bot_hourly_cap"
+        if cooldown > 0 and any(p == uid and now - ts < cooldown for ts, p in log):
+            return "drop", "peer_bot_cooldown"
+        if log and self._last_human_ts.get(gid, 0.0) <= log[-1][0]:
+            return "drop", "peer_bot_no_human_since"
+        log.append((now, uid))
+        return "direct", "peer_bot_addressed"
+
     def record_turn_outcome(
         self,
         group_id: str,
@@ -915,8 +971,9 @@ class ChatTurnCoordinator:
             return
         now_f = float(time.time() if now is None else now)
         if is_silent:
-            # Model chose <silent/> -> immediately close active follow-up window
-            if is_followup or is_ambient:
+            # Model chose <silent/> on a follow-up turn -> immediately close active follow-up window.
+            # Unrelated ambient <silent/> on a bystander's message must not clear an active follow-up.
+            if is_followup:
                 self._active_conv_state.pop(gid, None)
             return
         # Bot spoke! Open/extend the rolling 60s follow-up window for everyone in the replied batch.
@@ -1013,6 +1070,8 @@ def resolve_group_listening_config(
         "active_conv_window_secs": _env.safe_float(e.get("ACTIVE_CONV_WINDOW_SECS"), 60.0, min_val=0.0),
         "active_conv_min_gap_secs": _env.safe_float(e.get("ACTIVE_CONV_MIN_GAP_SECS"), 10.0, min_val=0.0),
         "ambient_daily_limit": _env.safe_int(e.get("GUARD_AMBIENT_DAILY_LIMIT"), 300, min_val=0),
+        "peer_bot_wake_per_hour": _env.safe_int(e.get("PEER_BOT_WAKE_PER_HOUR"), 2, min_val=0),
+        "peer_bot_wake_cooldown_secs": _env.safe_float(e.get("PEER_BOT_WAKE_COOLDOWN_SECS"), 900.0, min_val=0.0),
         "active_conv_followup": True,
         # Wakeup / poke / join / repeat
         "name_wakeup": True,

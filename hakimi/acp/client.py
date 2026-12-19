@@ -376,7 +376,15 @@ class ACPClient:
             if ukind == "usage_update":
                 u = _proc.normalize_usage(upd.get("usage") if isinstance(upd.get("usage"), dict) else upd)
                 if u and sid in self._turn_usage:
-                    self._turn_usage[sid] = u
+                    prev_u = self._turn_usage.get(sid)
+                    if isinstance(prev_u, dict):
+                        merged_u = dict(prev_u)
+                        for k, v in u.items():
+                            if v > 0 or k not in merged_u:
+                                merged_u[k] = v
+                        self._turn_usage[sid] = merged_u
+                    else:
+                        self._turn_usage[sid] = u
             elif ukind == "agent_message_chunk":
                 if sid in self._turn_buffers:
                     txt = _extract_chunk_text(upd.get("content"))
@@ -824,7 +832,15 @@ class ACPClient:
                     session_cancelled_cleanly=False,
                 )
             result = res.get("result") if isinstance(res.get("result"), dict) else {}
-            usage = _proc.normalize_usage(result.get("usage")) or self._turn_usage.get(sid)
+            res_usage = _proc.normalize_usage(result.get("usage"))
+            turn_usage = self._turn_usage.get(sid)
+            if isinstance(res_usage, dict) and isinstance(turn_usage, dict):
+                usage: Optional[Dict[str, int]] = dict(res_usage)
+                for ck in ("context_used", "context_size"):
+                    if not usage.get(ck) and turn_usage.get(ck):
+                        usage[ck] = int(turn_usage[ck])
+            else:
+                usage = res_usage or turn_usage
             text = "".join(self._turn_buffers.get(sid, []))
             self._completed_jobs += 1
             return PromptTurnResult(

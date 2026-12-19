@@ -1909,7 +1909,7 @@ class TestV4PromptAuditOptimizations(IsolatedProjectMixin, unittest.TestCase):
         self.assertLessEqual(len(hdr), prompt_spec.V2_STATUS_HEADER_MAX_CHARS)
         self.assertIn("·禁搜⟧", hdr)
 
-        # Custom plugin fragment must still obey V4_GEMINI_MAX_CHARS
+        # Custom plugin fragment: kept whole by default (no cap); obeys PROMPT_V4_MAX_CHARS when set
         class _BigFragPlugin(bot_plugins.BotPlugin):
             id = "_test_big_frag"
             name = "大插件"
@@ -1919,12 +1919,20 @@ class TestV4PromptAuditOptimizations(IsolatedProjectMixin, unittest.TestCase):
             def get_system_prompt_fragment(self, settings):
                 return "规则内容" * 400
 
-        with mock.patch.object(bot_plugins, "list_plugins", return_value=[_BigFragPlugin()]), \
-                mock.patch.object(bot_plugins, "is_enabled", return_value=True), \
-                mock.patch.object(bot_plugins, "get_settings", return_value={}):
-            compiled = bot_plugins.render_sandbox_gemini_md(
-                "## 二、你是谁\n- 我是哈基米。\n", prompt_mode="v4"
-            )
+        def _compile() -> str:
+            with mock.patch.object(bot_plugins, "list_plugins", return_value=[_BigFragPlugin()]), \
+                    mock.patch.object(bot_plugins, "is_enabled", return_value=True), \
+                    mock.patch.object(bot_plugins, "get_settings", return_value={}):
+                return bot_plugins.render_sandbox_gemini_md(
+                    "## 二、你是谁\n- 我是哈基米。\n", prompt_mode="v4"
+                )
+
+        with mock.patch.dict(os.environ, {"PROMPT_V4_MAX_CHARS": "0"}):
+            uncapped = _compile()
+        self.assertIn("规则内容" * 400, uncapped)
+        self.assertGreater(len(uncapped), prompt_spec.V4_GEMINI_MAX_CHARS)
+        with mock.patch.dict(os.environ, {"PROMPT_V4_MAX_CHARS": str(prompt_spec.V4_GEMINI_MAX_CHARS)}):
+            compiled = _compile()
         self.assertLessEqual(len(compiled), prompt_spec.V4_GEMINI_MAX_CHARS)
 
     def test_v4_sticker_on_demand_gating_and_annotator_dedup(self) -> None:

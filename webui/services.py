@@ -2340,7 +2340,7 @@ def parse_native_log_line(source, raw_line, offset=0, *, default_date=""):
     low = msg.lower()
     if any(k in low for k in ("error", "traceback", "exception", "failed", "fatal", "panic", "失败")):
         level = "ERROR"
-    elif any(k in low for k in ("warn", "warning", "exited", "closed", "timeout", "terminated", "rejected", "retry", "fallback", "lost lease", "offline", "异常退出")):
+    elif any(k in low for k in ("warn", "warning", "exited", "closed", "timeout", "terminated", "rejected", "retry", "fallback", "lost lease", "offline", "异常退出", "acp_err=", "aborted")):
         level = "WARN"
     else:
         level = "INFO"
@@ -2366,6 +2366,23 @@ def parse_native_log_line(source, raw_line, offset=0, *, default_date=""):
     if em:
         e2e_ms = int(em.group(1))
         fields["duration"] = f"{e2e_ms / 1000.0:.1f}s"
+    else:
+        el_m = re.search(r"\belapsed_ms=([0-9]+(?:\.[0-9]+)?)\b", msg)
+        if el_m:
+            fields["duration"] = f"{float(el_m.group(1)):.1f}ms"
+    if "qq_lookup" in low:
+        km = re.search(r"\bkind=([a-zA-Z0-9_-]+)\b", msg)
+        if km:
+            fields["kind"] = km.group(1)
+        mm = re.search(r"\bmatched=(\d+)\b", msg)
+        if mm:
+            fields["matched"] = mm.group(1)
+    hm = re.search(r"\bhits=(\d+)\b", msg)
+    if hm:
+        fields["hits"] = hm.group(1)
+    om = re.search(r"\border=(relevance|oldest|newest)\b", msg)
+    if om:
+        fields["order"] = om.group(1)
     pm = re.search(r"\bpid=(\d+)\b", msg)
     if pm:
         fields["pid"] = pm.group(1)
@@ -3489,7 +3506,11 @@ def _compute_overview_locked():
         "qq_version": nc_vers.get("qq", ""),
         "user_id": login_info.get("user_id") or env.get("BOT_QQ_ID", ""),
         "qq": login_info.get("user_id") or env.get("BOT_QQ_ID", ""),
-        "nickname": login_info.get("nickname") or (stores._split_csv(env.get("BOT_CALL_NAMES", "哈基米"))[0:1] or ["哈基米"])[0],
+        "nickname": (
+            login_info.get("nickname")
+            or str(env.get("BOT_NAME") or "").strip()
+            or (stores._split_csv(env.get("BOT_CALL_NAMES", "哈基米"))[0:1] or ["哈基米"])[0]
+        ),
         "group_count": len(nc_groups.get("groups") or []),
         "groups_count": len(nc_groups.get("groups") or []),
         "friend_count": len(nc_friends),
@@ -4063,7 +4084,7 @@ def _run_control_locked(act, action):
 
 
 # ---------------------------------------------------------------------------
-# Local Chat History Archive (read-only query against data/chat_history.db)
+# Local Chat History Archive (read-only query against data/runtime.db)
 # ---------------------------------------------------------------------------
 
 _CHAT_KEY_STRICT_RE = re.compile(r"^(g|group|dm):([0-9]{4,20})$")
@@ -4094,7 +4115,7 @@ def _resolve_archive_chat_key(chat_key="", session_key="", is_group=None, target
 
 
 def get_session_archive(chat_key="", session_key="", is_group=None, target_id="", query="", limit=80, offset=0):
-    """Read-only view of archived QQ chat messages in data/chat_history.db."""
+    """Read-only view of archived QQ chat messages in data/runtime.db."""
     resolved_key = _resolve_archive_chat_key(
         chat_key=chat_key, session_key=session_key, is_group=is_group, target_id=target_id
     )
@@ -4126,15 +4147,23 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
     lim = max(1, min(200, int(limit or 80)))
     off = max(0, int(offset or 0))
     q = str(query or "").strip()
+    bot_display_name = str(env.get("BOT_NAME") or "").strip() or "及其猫"
     try:
         with _sqlite_util.read_conn(db_path) as conn:
+            conn.create_function("py_lower", 1, lambda s: "" if s is None else str(s).lower())
             where = "chat_key = ?"
             params = [resolved_key]
             if q:
-                q_esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                like = f"%{q_esc}%"
-                where += " AND (text LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\')"
-                params.extend([like, like, like])
+                terms = [t for t in re.split(r"\s+", q) if t][:8]
+                for term in terms:
+                    q_esc = term.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    like = f"%{q_esc}%"
+                    where += (
+                        " AND (py_lower(text) LIKE ? ESCAPE '\\'"
+                        " OR py_lower(sender_name) LIKE ? ESCAPE '\\'"
+                        " OR py_lower(user_id) LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like, like, like])
             total_row = conn.execute(f"SELECT COUNT(1) AS cnt FROM messages WHERE {where}", params).fetchone()
             raw_total = int(total_row["cnt"] if total_row else 0)
             admin_ids = set(stores._split_csv(env.get("ADMIN_QQ_IDS", "")))
@@ -4196,7 +4225,7 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
             "ts": ts_val,
             "time_iso": _ts_to_iso(ts_val),
             "user_id": str(row["user_id"] or ""),
-            "sender_name": str(row["sender_name"] or ""),
+            "sender_name": str(row["sender_name"] or "") or (bot_display_name if bool(row["is_bot"]) else ""),
             "is_bot": bool(row["is_bot"]),
             "reply_to_id": str(row["reply_to_id"] or ""),
             "text": str(row["text"] or ""),

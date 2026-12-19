@@ -1690,12 +1690,13 @@ def render_sandbox_gemini_md(
             parts_v4.append(_PLUGIN_PROMPT_END)
             plugin_tail = "\n" + "\n".join(parts_v4) + "\n"
 
+        max_v4 = 0
         try:
             import prompt_spec as _prompt_spec
             enabled_map = {inst.id: is_enabled(inst.id, config=cfg) for inst in plugins}
             settings_map = {inst.id: get_settings(inst.id, config=cfg) for inst in plugins}
-            max_v4 = getattr(_prompt_spec, "V4_GEMINI_MAX_CHARS", 3500)
-            core_budget = max(200, max_v4 - len(plugin_tail)) if plugin_tail else max_v4
+            max_v4 = _prompt_spec.v4_prompt_cap()  # 0 = no cap (default)
+            core_budget = (max(200, max_v4 - len(plugin_tail)) if plugin_tail else max_v4) if max_v4 > 0 else 0
             compiled_v4 = _prompt_spec.render_v4_constitution(
                 workspace_text,
                 enabled_plugins=enabled_map,
@@ -1706,12 +1707,11 @@ def render_sandbox_gemini_md(
         except Exception as exc:
             _log_hook_error("prompt_spec", "render_v4_constitution", exc)
             compiled_v4 = workspace_text
-            max_v4 = 3500
 
         if not plugin_tail:
             return compiled_v4
         combined_v4 = compiled_v4.rstrip("\n") + plugin_tail
-        if len(combined_v4) > max_v4:
+        if max_v4 > 0 and len(combined_v4) > max_v4:
             # Keep the plugin section intact when possible; only hard-cap if plugin fragments alone overflow
             avail_tail = max(0, max_v4 - len(compiled_v4.rstrip("\n")) - 1)
             if avail_tail > 0:

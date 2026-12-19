@@ -722,7 +722,7 @@ export async function mount(container, ctx) {
       const total = Number(archiveDetail?.total || 0);
       const retDays = Number(archiveDetail?.retention_days ?? 30);
       if (!archiveDetail?.available) {
-        stream.innerHTML = `<div class="empty-state"><div class="text-sm text-muted">本地历史归档库（data/chat_history.db）尚未生成</div></div>`;
+        stream.innerHTML = `<div class="empty-state"><div class="text-sm text-muted">本地历史归档库（data/runtime.db）尚未生成</div></div>`;
         return;
       }
       if (!msgs.length) {
@@ -733,7 +733,7 @@ export async function mount(container, ctx) {
       stream.innerHTML = headerBanner + msgs.map((m) => {
         const uid = String(m.user_id || '');
         const isBot = Boolean(m.is_bot) || (botUin && uid === botUin);
-        const sname = m.sender_name || (isBot ? '哈基米' : uid || '群友');
+        const sname = m.sender_name || (isBot ? '及其猫' : uid || '群友');
         const avUrl = !isBot && uid ? getAvatarUrl(false, uid) : '';
         const senderEl = !isBot && uid
           ? `<button type="button" class="link-btn" style="font-size:11.5px;color:var(--text-secondary);" data-jump-uid="${escapeHtml(uid)}" title="查看 ${escapeHtml(uid)} 的记忆">${escapeHtml(sname)}</button>`

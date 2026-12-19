@@ -2487,6 +2487,14 @@ from .memory_store import (  # noqa: E402,F401
     get_user_memory_traces,
     list_dlq_messages,
     list_group_memories,
+    decide_peer_bot_candidate,
+    list_group_state,
+    list_group_state_ops,
+    list_peer_bot_candidates,
+    prune_group_state_self,
+    undo_group_state_batch,
+    undo_group_state_member,
+    update_group_state_item,
     list_memories,
     list_memory_conflicts,
     list_memory_tombstones,
@@ -2498,6 +2506,8 @@ from .memory_store import (  # noqa: E402,F401
     trigger_consolidation,
     update_group_memory,
     update_memory,
+    update_session_handoff,
+    delete_session_handoff,
 )
 
 _memory_store._stores_mod = sys.modules[__name__]

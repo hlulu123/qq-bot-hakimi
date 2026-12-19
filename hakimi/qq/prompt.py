@@ -31,6 +31,8 @@ import prompt_spec as _prompt_spec
 import qq_actions as _qq_actions
 import skill_cards as _skill_cards
 import user_memory as _user_memory
+import call_detect as _call
+import group_state as _group_state
 
 from . import onebot as _onebot
 
@@ -154,6 +156,37 @@ def _advance_watermark(
         if (not cur_mid) or (_num_mid(cmid) > _num_mid(cur_mid)):
             return (float(cand_ts), cmid)
     return (cur_ts, cur_mid)
+
+
+# Slow-changing blocks (self memory, [群约定与群梗]) already shown to the current agy session.
+# chat_key -> {"sid": session id, "sigs": {block: signature}, "turns": turns since last full send}
+_STABLE_SENT: Dict[str, Dict[str, Any]] = {}
+_STABLE_SENT_MAX = 2000
+
+
+def _stable_blocks_to_send(
+    chat_key: str, session_id: str, fresh: bool, sigs: Dict[str, str], refresh_turns: int
+) -> Set[str]:
+    """Names of the slow-changing blocks to (re)send this turn: all of them on a new session or every
+    ``refresh_turns`` turns, otherwise only those whose content changed. ``refresh_turns<=0`` = always all."""
+    if refresh_turns <= 0 or not chat_key or not session_id:
+        return {k for k, v in sigs.items() if v}
+    st = _STABLE_SENT.get(chat_key)
+    if fresh or st is None or st.get("sid") != session_id or int(st.get("turns") or 0) >= refresh_turns:
+        if len(_STABLE_SENT) >= _STABLE_SENT_MAX:
+            _STABLE_SENT.clear()
+        st = {"sid": session_id, "sigs": {}, "turns": 0}
+        _STABLE_SENT[chat_key] = st
+    st["turns"] = int(st.get("turns") or 0) + 1
+    send: Set[str] = set()
+    for name, sig in sigs.items():
+        if not sig:
+            st["sigs"][name] = ""
+            continue
+        if st["sigs"].get(name) != sig:
+            send.add(name)
+            st["sigs"][name] = sig
+    return send
 
 
 def _filter_history_rows(
@@ -342,6 +375,7 @@ def _format_history_lines(
     include_msg_ids: bool = False,
     max_items: int = 20,
     privileged: bool = False,
+    sender_labeler: Optional[Callable[[str, str], str]] = None,
 ) -> str:
     lines: List[str] = []
     for r in rows:
@@ -352,6 +386,8 @@ def _format_history_lines(
         sender = _safe_attr_sender(r.get("sender_name") or "群友")[:24]
         uid = _safe_attr_id(r.get("user_id"))
         role_tag = "你" if r.get("is_bot") else (f"{sender}({uid})" if uid else sender)
+        if sender_labeler is not None and not r.get("is_bot"):
+            role_tag += sender_labeler(uid, sender)
         safe_mid = _safe_attr_id(r.get("message_id")) if include_msg_ids else ""
         mid_tag = f" [msg_id={safe_mid}]" if safe_mid else ""
         body = _san.sanitize_untrusted_text(raw_txt, single_line=True, max_len=360)
@@ -362,6 +398,7 @@ def _format_history_lines(
 
 def _render_batch_chat_block(
     entries: List[Dict[str, Any]],
+    sender_labeler: Optional[Callable[[str, str], str]] = None,
 ) -> str:
     """Render a multi-message batch inside ``<data src=chat batch=N>`` (Section 5.2).
 
@@ -375,6 +412,8 @@ def _render_batch_chat_block(
         uid = _safe_attr_id(ent.get("user_id"))
         mid = _safe_attr_id(ent.get("message_id"))
         who = f"{sname}({uid})" if uid else sname
+        if sender_labeler is not None:
+            who += sender_labeler(uid, sname)
         mid_tag = f" [msg_id={mid}]" if mid else ""
         trig_tag = str(ent.get("trigger_tag") or "").strip()
         trig_part = f" {trig_tag}" if trig_tag else ""
@@ -905,6 +944,14 @@ async def _fetch_and_normalize_images(
     return blocks, raw_list
 
 
+def _mem_db_path_for_state(mem_db_path: Optional[str]) -> str:
+    try:
+        from memory_engine import db as _mem_db
+        return _mem_db.resolve_db_path(mem_db_path)
+    except Exception:
+        return str(mem_db_path or "")
+
+
 async def build_turn_prompt(
     *,
     event: Dict[str, Any],
@@ -956,6 +1003,13 @@ async def build_turn_prompt(
     memory_text = str(texts.get("memory_text") or plain_text).strip()
 
     eff_env = env if isinstance(env, dict) else dict(_env.snapshot_env())
+    # 〔机器人〕 for other bots, 〔名字像你，不是你〕 for members whose name looks like ours (QQ decides).
+    _peer_ids = _call.peer_bot_ids(eff_env)
+    _aliases = _call.bot_aliases(eff_env)
+
+    def sender_labeler(uid: str, name: str) -> str:
+        return _call.sender_label(uid, name, bot_qq=bot_qq_id, peers=_peer_ids, aliases=_aliases)
+
     eff_prompt_mode = (
         str(prompt_mode or eff_env.get("BOT_PROMPT_MODE") or "v4").strip().lower() or "v4"
     )
@@ -964,7 +1018,8 @@ async def build_turn_prompt(
     plugin_settings = dict(_plugins.builtin_settings_snapshot())
     history_count = max(5, min(40, _env.safe_int(eff_env.get("GROUP_HISTORY_COUNT"), 20, min_val=5, max_val=40)))
     unseen_window_enabled = _env.coerce_bool(eff_env.get("UNSEEN_WINDOW_ENABLED", "1"), True)
-    unseen_max = _env.safe_int(eff_env.get("GROUP_UNSEEN_MAX"), 10, min_val=1, max_val=100)
+    unseen_max = _env.safe_int(eff_env.get("GROUP_UNSEEN_MAX"), 30, min_val=1, max_val=100)
+    unseen_max_chars = _env.safe_int(eff_env.get("GROUP_UNSEEN_MAX_CHARS"), 2400, min_val=0, max_val=20000)
     context_media_v2 = _env.coerce_bool(eff_env.get("CONTEXT_MEDIA_V2", "1"), True)
     unseen_image_max = _env.safe_int(eff_env.get("UNSEEN_IMAGE_MAX"), 2, min_val=0, max_val=4)
     ctx_img_max_age = float(_env.safe_int(eff_env.get("CONTEXT_IMAGE_MAX_AGE_SECS"), 600, min_val=30, max_val=3600))
@@ -1912,6 +1967,45 @@ async def build_turn_prompt(
         timer.record("vision_ms", time.monotonic() - t0)
         return imgs, raw_imgs, loaded_specs, failed_primary, expected_primary, fwd_text, quote_line, replied_older, expanded_fwd_mids
 
+    async def _quoted_text_for_memory() -> str:
+        """Text of the messages this turn quotes, for the memory search (MEMORY_RECALL_QUERY_CONTEXT).
+
+        Looked up locally (recent cache, then runtime.db) because _do_media_and_forwards resolves
+        quotes concurrently. The bot's own quoted replies are left out unless
+        MEMORY_RECALL_QUOTE_SELF=1: searching with its own words feeds its own gags back.
+        """
+        if not _env.env_bool("MEMORY_RECALL_QUERY_CONTEXT", False, env=eff_env):
+            return ""
+        include_self = _env.env_bool("MEMORY_RECALL_QUOTE_SELF", False, env=eff_env)
+        if is_batch_mode:
+            rids = [str(e["texts"].get("reply_to_id") or "").strip() for e in batch_entries]
+        else:
+            rids = [str(texts.get("reply_to_id") or "").strip()]
+        parts: List[str] = []
+        seen: Set[str] = set()
+        for rid in rids:
+            if not rid or rid in seen or len(seen) >= 3:
+                continue
+            seen.add(rid)
+            row: Optional[Dict[str, Any]] = None
+            for r in reversed(cached_recent_raw or ()):
+                if isinstance(r, dict) and str(r.get("message_id") or "").strip() == rid:
+                    row = r
+                    break
+            if row is None:
+                try:
+                    row = await asyncio.to_thread(
+                        _store_msgs.get_by_message_id, chat_key, rid, db_path=runtime_db_path
+                    )
+                except Exception:
+                    row = None
+            if not row or (row.get("is_bot") and not include_self):
+                continue
+            q_body = _REPLY_PREFIX_STRIP_RE.sub("", str(row.get("text") or "").strip()).strip()
+            if q_body:
+                parts.append(q_body[:200])
+        return "\n".join(parts)
+
     async def _do_memory() -> Tuple[str, str, str, bool, List[str]]:
         if not mem_recall_on:
             return "", "", "", False, []
@@ -1944,6 +2038,9 @@ async def build_turn_prompt(
                 enabled_plugins=mem_enabled_flags,
                 plugin_settings=plugin_settings,
             )
+            mem_quote_text = await _quoted_text_for_memory()
+            if mem_quote_text:
+                mem_kw["quoted_text"] = mem_quote_text
             if is_batch_mode and len(batch_sender_uids) >= 2:
                 try:
                     m_params = inspect.signature(_user_memory.build_prompt_memory_blocks).parameters
@@ -2075,9 +2172,20 @@ async def build_turn_prompt(
             ]
         # Unified renderability filter BEFORE counting and slicing so omitted count matches displayed lines exactly
         renderable_rows = [r for r in filtered_all if _is_renderable_history_row(r, privileged=is_admin_dm)]
-        if len(renderable_rows) > unseen_max:
-            omitted_rows = renderable_rows[:-unseen_max]
-            history_rows = renderable_rows[-unseen_max:]
+        # Raw window: up to GROUP_UNSEEN_MAX lines, newest first, within GROUP_UNSEEN_MAX_CHARS (GPT v3: ~1500-2400 chars).
+        unseen_cap = unseen_max
+        if unseen_max_chars > 0:
+            used_chars = 0
+            fit = 0
+            for r_u in reversed(renderable_rows[-unseen_max:]):
+                used_chars += min(len(str(r_u.get("text") or "")), 360) + 18
+                if used_chars > unseen_max_chars and fit >= 3:
+                    break
+                fit += 1
+            unseen_cap = max(1, min(unseen_max, fit))
+        if len(renderable_rows) > unseen_cap:
+            omitted_rows = renderable_rows[:-unseen_cap]
+            history_rows = renderable_rows[-unseen_cap:]
             if is_delta_mode or has_seam_cutoff:
                 unseen_omitted_count = len(omitted_rows)
                 more_than_500 = (
@@ -2087,12 +2195,12 @@ async def build_turn_prompt(
                 )
                 earliest_hm = _format_hm_safe(omitted_rows[0].get("ts")) if omitted_rows else "--:--"
                 cnt_txt = "超过 500 条" if more_than_500 else f"{unseen_omitted_count} 条"
-                if is_ambient or (allow_lookup is False):
+                if (allow_lookup is False) or (allow_lookup is None and is_ambient):
                     unseen_omission_note = f"⟦更早还有 {cnt_txt}未列出⟧"
                 else:
                     since_part = f"（{earliest_hm} 起）" if earliest_hm != "--:--" else ""
                     unseen_omission_note = (
-                        f"⟦未读较多：只列出最新 {unseen_max} 条，更早还有 {cnt_txt}{since_part}，"
+                        f"⟦未读较多：只列出最新 {unseen_cap} 条，更早还有 {cnt_txt}{since_part}，"
                         f"需要时用 qq_lookup 的 history 翻⟧"
                     )
         else:
@@ -2121,6 +2229,59 @@ async def build_turn_prompt(
             history_rows = recent_clean[-max(12, min(32, after_cnt)):]
         else:
             history_rows = recent_clean
+
+    # First turn after a rollover: also show the last lines *before* the summary cutoff. The summary alone
+    # loses tone, who-said-what and running jokes; overlapping with it is fine (ROLLOVER_HANDOFF_RAW_LINES=0 → off).
+    handoff_raw_str = ""
+    handoff_raw_lines = _env.safe_int(eff_env.get("ROLLOVER_HANDOFF_RAW_LINES"), 30, min_val=0, max_val=80)
+    if has_seam_cutoff and handoff_raw_lines > 0:
+        try:
+            if summary_cutoff_row_id > 0:
+                before_raw = await asyncio.to_thread(
+                    _store_msgs.get_after_row_id,
+                    chat_key,
+                    0,
+                    until_row_id=summary_cutoff_row_id,
+                    limit=handoff_raw_lines * 2,
+                    db_path=runtime_db_path,
+                )
+            else:
+                before_raw = await asyncio.to_thread(
+                    _store_msgs.get_after,
+                    chat_key,
+                    0.0,
+                    limit=handoff_raw_lines * 2,
+                    until_ts=float(summary_cutoff_ts),
+                    db_path=runtime_db_path,
+                )
+            before_rows = [
+                r
+                for r in _filter_history_rows(
+                    list(before_raw or ()),
+                    session_is_fresh=True,
+                    min_after_ts=reset_cutoff_ts,
+                    cutoff_ts=eff_cutoff_ts,
+                    exclude_msg_ids=set(excl_ids),
+                    max_items=0,
+                )
+                if _is_renderable_history_row(r, privileged=is_admin_dm)
+            ][-handoff_raw_lines:]
+            budget, keep = 6000, 0
+            for r_b in reversed(before_rows):
+                budget -= min(len(str(r_b.get("text") or "")), 360) + 18
+                if budget < 0:
+                    break
+                keep += 1
+            if keep:
+                handoff_raw_str = _format_history_lines(
+                    before_rows[-keep:],
+                    include_msg_ids=False,
+                    max_items=0,
+                    privileged=is_admin_dm,
+                    sender_labeler=sender_labeler,
+                )
+        except Exception:
+            handoff_raw_str = ""
 
     # Enrich peer_uids from refreshed cutoff-safe history_rows as well (for downstream [[QQ:wiki]] lookups)
     for r in reversed(history_rows):
@@ -2286,7 +2447,120 @@ async def build_turn_prompt(
             is_global_admin=eff_is_global_admin,
         )
 
+    # Per-turn group state + read-only identity (ported from the offline prototype; existing memory.db only).
+    identity_text = ""
+    self_notes_text = ""
+    group_state_block = ""
+    gs_meme_text = ""
+    gs_meme_sig = ""
+    if eff_prompt_mode == "v4" and _group_state.enabled(eff_env):
+        # The bot's own memory, every turn: read-only core from config + appendable notes from memory.db.
+        try:
+            identity_text, self_notes_text = await asyncio.to_thread(
+                _group_state.self_memory_text, str(bot_qq_id or ""), eff_env, _mem_db_path_for_state(mem_db_path)
+            )
+        except Exception:
+            identity_text, self_notes_text = _group_state.identity_line(bot_qq_id, eff_env), ""
+        if is_group and mem_recall_on:
+            try:
+                gs_names: Dict[str, str] = {}
+                gs_recent: List[str] = []
+                # "刚说过话的其他人" means just now: after a quiet night the history window reaches back days.
+                recent_secs = _env.safe_int(eff_env.get("GROUP_STATE_RECENT_SECS"), 7200, min_val=0, max_val=7 * 86400)
+                recent_floor = (time.time() - recent_secs) if recent_secs > 0 else 0.0
+                for r in reversed(history_rows):
+                    ruid = str(r.get("user_id") or "").strip()
+                    if not ruid:
+                        continue
+                    gs_names.setdefault(ruid, str(r.get("sender_name") or ""))
+                    try:
+                        r_ts = float(r.get("ts") or 0.0)
+                    except (TypeError, ValueError):
+                        r_ts = 0.0
+                    if ruid not in gs_recent and (recent_floor <= 0.0 or r_ts >= recent_floor):
+                        gs_recent.append(ruid)
+                gs_names[str(user_id)] = sender_name
+                for be in batch_entries if is_batch_mode else ():
+                    buid = str(be.get("user_id") or "").strip()
+                    if buid:
+                        gs_names[buid] = str(be.get("sender_name") or buid)
+                gs_targets: List[str] = []
+                gs_events = [event] + ([be.get("event") or {} for be in batch_entries] if is_batch_mode else [])
+                for ev_i in gs_events:
+                    msg_i = ev_i.get("message") if isinstance(ev_i, dict) else None
+                    for seg in msg_i if isinstance(msg_i, list) else ():
+                        if isinstance(seg, dict) and seg.get("type") == "at":
+                            q = str((seg.get("data") or {}).get("qq") or "").strip()
+                            if q.isdigit() and q != str(bot_qq_id):
+                                gs_targets.append(q)
+                reply_mid = str(texts.get("reply_to_id") or "").strip()
+                if reply_mid:
+                    for r in history_rows:
+                        if str(r.get("message_id") or "") == reply_mid:
+                            gs_targets.append(str(r.get("user_id") or ""))
+                            break
+                gs = await asyncio.to_thread(
+                    _group_state.build_group_state,
+                    db_path=_mem_db_path_for_state(mem_db_path),
+                    chat_key=chat_key,
+                    group_id=str(group_id or ""),
+                    speaker_uids=list(batch_sender_uids or [str(user_id)]),
+                    names=gs_names,
+                    target_uids=gs_targets,
+                    recent_uids=gs_recent,
+                    query_text=combined_plain_text,
+                    bot_qq_id=str(bot_qq_id or ""),
+                    env=eff_env,
+                    already_shown=memory_block,
+                )
+                group_state_block = str(gs.get("block") or "")
+                gs_meme_text = str(gs.get("meme_text") or "")
+                gs_meme_sig = str(gs.get("meme_sig") or "")
+                if gs.get("claim_texts"):
+                    memory_block = _group_state.drop_claim_lines(memory_block, gs["claim_texts"])
+            except Exception:
+                group_state_block = ""
+                gs_meme_text = ""
+    # Self memory and [群约定与群梗] were rebuilt and resent every turn (~46% of those lines repeated):
+    # send them on the first turn of a session, then only when they change (refresh every N turns).
+    stable_skipped: List[str] = []
+    if eff_prompt_mode == "v4" and (identity_text or self_notes_text or gs_meme_text):
+        refresh_turns = _env.safe_int(eff_env.get("PROMPT_STABLE_REFRESH_TURNS"), 15, min_val=0, max_val=200)
+        sigs = {
+            "identity": hashlib.sha1(identity_text.encode("utf-8")).hexdigest() if identity_text else "",
+            "self_notes": hashlib.sha1(self_notes_text.encode("utf-8")).hexdigest() if self_notes_text else "",
+            "meme": hashlib.sha1(gs_meme_sig.encode("utf-8")).hexdigest() if gs_meme_text else "",
+        }
+        send_now = _stable_blocks_to_send(chat_key, str(session_id or ""), eff_session_fresh, sigs, refresh_turns)
+        if identity_text and "identity" not in send_now:
+            identity_text = ""
+            stable_skipped.append("自我记忆")
+        if self_notes_text and "self_notes" not in send_now:
+            self_notes_text = ""
+            if "自我记忆" not in stable_skipped:
+                stable_skipped.append("自我记忆")
+        if gs_meme_text and "meme" not in send_now and group_state_block.startswith(gs_meme_text):
+            group_state_block = group_state_block[len(gs_meme_text):].lstrip("\n")
+            stable_skipped.append("群约定与群梗")
+    if memory_block:
+        # Recalled debts / bets / pacts about the bot keep a "not binding" tag even when the person who made
+        # the claim is not in this turn (the 950万罐头 "条约" came back exactly that way, untagged).
+        try:
+            memory_block = _group_state.mark_claim_lines(memory_block, _group_state.bot_call_names(eff_env))
+        except Exception:
+            pass
+
     parts: List[str] = [status_header]
+    if identity_text:
+        parts.append(identity_text)
+    if stable_skipped:
+        parts.append(f"⟦{'、'.join(stable_skipped)}没变，见本会话前面⟧")
+    if self_notes_text:
+        parts.append(
+            "<data src=self_notes>\n"
+            + _san.neutralize_untrusted_delimiters(self_notes_text)
+            + "\n</data>"
+        )
     if action_block:
         parts.append(action_block)
     if skill_block:
@@ -2297,6 +2571,8 @@ async def build_turn_prompt(
             + _san.neutralize_untrusted_delimiters(handoff_text)
             + "\n</data>"
         )
+        if handoff_raw_str:
+            parts.append("<data src=handoff_raw>\n" + handoff_raw_str + "\n</data>")
     elif eff_session_fresh and continuity_block:
         parts.append(
             "<data src=continuity>\n"
@@ -2308,6 +2584,12 @@ async def build_turn_prompt(
         parts.append(
             "<data src=memory>\n"
             + _san.neutralize_untrusted_delimiters(combined_mem)
+            + "\n</data>"
+        )
+    if group_state_block:
+        parts.append(
+            "<data src=group_state>\n"
+            + _san.neutralize_untrusted_delimiters(group_state_block)
             + "\n</data>"
         )
 
@@ -2338,6 +2620,7 @@ async def build_turn_prompt(
         include_msg_ids=include_mids,
         max_items=max(len(history_rows), unseen_max if unseen_window_enabled else history_count),
         privileged=is_admin_dm,
+        sender_labeler=sender_labeler,
     )
     if hist_str:
         hist_tag = '<data src=history mode="delta">' if is_delta_mode else "<data src=history>"
@@ -2371,7 +2654,7 @@ async def build_turn_prompt(
         attached_mids.append(cur_ev_mid)
 
     if is_batch_mode:
-        parts.append(_render_batch_chat_block(batch_entries))
+        parts.append(_render_batch_chat_block(batch_entries, sender_labeler=sender_labeler))
     else:
         cur_msg_body = plain_text
         if is_join:

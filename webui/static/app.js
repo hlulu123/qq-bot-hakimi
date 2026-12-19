@@ -87,7 +87,7 @@ const NAV_GROUPS = [
         id: 'memory',
         label: '长期记忆',
         title: '长期记忆',
-        subtitle: '群友画像、私聊隔离、群共享记忆、Sleep 维护与冲突裁决。',
+        subtitle: '群友画像、私聊隔离、群共享记忆、群状态回滚、Sleep 维护与冲突裁决。',
         icon: 'brain',
       },
       {

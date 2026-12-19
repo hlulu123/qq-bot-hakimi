@@ -521,13 +521,15 @@ def normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
     out, has_out = _pick("outputTokens", "output_tokens", "candidatesTokenCount", "completion_tokens")
     thought, has_th = _pick("thoughtTokens", "thinking_tokens", "thought_tokens", "thoughtsTokenCount")
     total, has_tot = _pick("totalTokens", "total_tokens", "totalTokenCount")
+    ctx_used, has_ctx_used = _pick("context_used", "contextUsed", "used")
+    ctx_size, has_ctx_size = _pick("context_size", "contextSize", "size")
 
-    if not any((has_inp, has_cr, has_cw, has_out, has_th, has_tot)):
+    if not any((has_inp, has_cr, has_cw, has_out, has_th, has_tot, has_ctx_used, has_ctx_size)):
         return None
     summed = inp + cached_read + cached_write + out + thought
     if total <= 0:
         total = summed
-    return {
+    res: Dict[str, int] = {
         "input_tokens": inp,
         "cached_read_tokens": cached_read,
         "cached_write_tokens": cached_write,
@@ -535,3 +537,8 @@ def normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
         "thought_tokens": thought,
         "total_tokens": total,
     }
+    if has_ctx_used:
+        res["context_used"] = ctx_used
+    if has_ctx_size:
+        res["context_size"] = ctx_size
+    return res

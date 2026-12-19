@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import re
 import shutil
@@ -56,8 +57,15 @@ MCP_RO_TOOL_NAME = "qq_lookup"
 MCP_RO_EAGER_TOOL_NAME = "mcp_hakimi_ro_qq_lookup"
 _MCP_RO_ALLOWED_ARG_KEYS = frozenset({
     "kind", "domain", "query", "q", "who", "sender",
-    "around", "msg_id", "since", "limit", "n", "card_id", "toolsummary",
+    "order", "offset", "window", "context", "ctx",
+    "around", "msg_id", "before_id",
+    "since", "start", "end", "hours", "days",
+    "images", "include_images",
+    "limit", "n", "card_id", "toolsummary",
 })
+_MCP_RO_BOOL_ARG_KEYS = frozenset({"images", "include_images"})
+_MCP_RO_ID_ARG_KEYS = frozenset({"around", "msg_id", "before_id"})
+_MCP_RO_FLOAT_ARG_KEYS = frozenset({"hours", "days"})
 _CALL_MCP_OUTER_KEYS = frozenset({
     "servername", "server_name", "toolname", "tool_name",
     "arguments", "args", "toolsummary",
@@ -1406,9 +1414,23 @@ def _is_valid_mcp_ro_inner_args(args_obj: Any) -> bool:
         if v is None:
             continue
         if isinstance(v, bool):
+            if kl in _MCP_RO_BOOL_ARG_KEYS:
+                continue
             return False
         if isinstance(v, int):
-            if v < 0 or v > 100:
+            if kl in _MCP_RO_ID_ARG_KEYS:
+                if v < -(1 << 63) or v > (1 << 63) - 1:
+                    return False
+            elif kl == "offset":
+                if v < 0 or v > 500:
+                    return False
+            elif kl in _MCP_RO_FLOAT_ARG_KEYS:
+                if v < 0 or v > 8760:
+                    return False
+            elif v < 0 or v > 100:
+                return False
+        elif isinstance(v, float):
+            if kl not in _MCP_RO_FLOAT_ARG_KEYS or not math.isfinite(v) or v < 0 or v > 8760:
                 return False
         elif isinstance(v, str):
             if len(v) > 300 or "\x00" in v:

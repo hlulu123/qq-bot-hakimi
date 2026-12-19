@@ -306,6 +306,7 @@ class TestHotReloadRuntimeStatsAndMemoryBudget(IsolatedProjectMixin, unittest.Te
             extra_env={
                 "WEBUI_AUTH_TOKEN": self.AUTH_TOKEN,
                 "WEBUI_NO_AUTH": "",
+                "WEBUI_REQUIRE_AUTH": "1",
                 "WEBUI_ALLOW_REMOTE": "",
             },
         )

@@ -99,8 +99,11 @@ function matchesPreset(entry, preset) {
   if (preset === 'sticker') {
     return msg.includes('sticker') || msg.includes('meme') || msg.includes('表情包');
   }
+  if (preset === 'lookup') {
+    return msg.includes('qq_lookup') || msg.includes('[chat-history]') || msg.includes('chat-history') || msg.includes('tool_call_aborted');
+  }
   if (preset === 'permission') {
-    return msg.includes('blocked') || msg.includes('denied') || msg.includes('forbid') || msg.includes('越权') || msg.includes('拦截');
+    return msg.includes('blocked') || msg.includes('denied') || msg.includes('forbid') || msg.includes('tool_call_aborted') || msg.includes('越权') || msg.includes('拦截');
   }
   if (preset === 'slow') {
     const secs = parseDurationSecs(f.turn_duration ?? f.elapsed ?? f.duration ?? '');
@@ -173,6 +176,7 @@ export async function mount(container, ctx) {
             <option value="replied">只看真实回复</option>
             <option value="silent">只看潜水</option>
             <option value="batch">合并批次 / 排队丢弃</option>
+            <option value="lookup">查库 / 历史检索</option>
             <option value="rollover">换会话摘要</option>
             <option value="repeat">复读事件</option>
             <option value="sticker">表情包</option>

@@ -175,6 +175,8 @@ const ENV_TAB_MAP = {
   GUARD_AMBIENT_DAILY_LIMIT: 'listening',
   GUARD_SOFT_CALL_WAKEUP: 'listening',
   AMBIENT_MIN_GAP_SECS: 'listening',
+  AMBIENT_LOOKUP_ENABLED: 'listening',
+  AMBIENT_LOOKUP_MAX_PER_HOUR: 'listening',
   ACTIVE_CONV_WINDOW_SECS: 'listening',
   ACTIVE_CONV_MIN_GAP_SECS: 'listening',
   LOW_SIGNAL_FILLER: 'listening',
@@ -219,6 +221,7 @@ const ENV_TAB_MAP = {
   // 3. Naming & display
   BOT_CALL_NAMES: 'style',
   BOT_SOFT_CALL_CUES: 'style',
+  BOT_CALL_POSITION_ONLY: 'style',
   ADMIN_DM_TURBO: 'style',
   // 4. Reasoning, unseen window, rollover & router
   AGY_CHAT_MODEL: 'reasoning',
@@ -228,12 +231,15 @@ const ENV_TAB_MAP = {
   GROUP_HISTORY_COUNT: 'reasoning',
   UNSEEN_WINDOW_ENABLED: 'reasoning',
   GROUP_UNSEEN_MAX: 'reasoning',
+  GROUP_UNSEEN_MAX_CHARS: 'reasoning',
   ROLLOVER_TURNS: 'reasoning',
   ROLLOVER_CTX: 'reasoning',
   ROLLOVER_FORCE_TURNS: 'reasoning',
   ROLLOVER_FORCE_CTX: 'reasoning',
   ROLLOVER_IDLE_SECS: 'reasoning',
   ROLLOVER_SUMMARY_MAX_CHARS: 'reasoning',
+  ROLLOVER_HANDOFF_RAW_LINES: 'reasoning',
+  PROMPT_V4_MAX_CHARS: 'reasoning',
   BOT_ROUTER_URL: 'reasoning',
   BOT_ROUTER_MODEL: 'reasoning',
   BOT_ROUTER_API_KEY: 'reasoning',
@@ -248,10 +254,18 @@ const ENV_TAB_MAP = {
   ACP_SESSIONS_PER_PROC: 'architecture',
   // 6. Identity, connection & timeouts
   BOT_QQ_ID: 'system',
+  BOT_NAME: 'system',
   ADMIN_QQ_IDS: 'system',
+  BOT_OWNER_QQ: 'system',
   GROUP_WHITELIST_ENABLED: 'system',
   GROUP_WHITELIST_IDS: 'system',
   IGNORED_BOT_QQ_IDS: 'system',
+  PEER_BOT_QQ_IDS: 'system',
+  PEER_BOT_NAMES: 'system',
+  PEER_BOT_WAKE_PER_HOUR: 'system',
+  PEER_BOT_WAKE_COOLDOWN_SECS: 'system',
+  BOT_OWNER_NAME: 'system',
+  BOT_SELF_CORE: 'system',
   UPSTREAM_ERROR_REPLY: 'system',
   NAPCAT_HTTP_URL: 'system',
   NAPCAT_WS_URL: 'system',
@@ -262,6 +276,15 @@ const ENV_TAB_MAP = {
   AGY_BIN: 'system',
   AGY_WORK_DIR: 'system',
 };
+
+const GROUP_STATE_KEYS = [
+  'GROUP_STATE_BLOCK_ENABLED',
+  'GROUP_STATE_MAX_CHARS',
+  'GROUP_STATE_CURATOR',
+  'PEER_BOT_NOMINATE',
+  'PEER_BOT_AUTO_ACCEPT_AFTER',
+  'SELF_MEMORY_WEEKLY_PRUNE',
+];
 
 const MEMORY_COMMON_KEYS = new Set([
   'USER_MEMORY_ENABLED',
@@ -1066,6 +1089,8 @@ export async function mount(container, ctx) {
         'require_mention',
         'GUARD_AMBIENT_LISTEN',
         'AMBIENT_MIN_GAP_SECS',
+        'AMBIENT_LOOKUP_ENABLED',
+        'AMBIENT_LOOKUP_MAX_PER_HOUR',
         'ACTIVE_CONV_WINDOW_SECS',
         'ACTIVE_CONV_MIN_GAP_SECS',
         'GUARD_AMBIENT_DAILY_LIMIT',
@@ -1160,7 +1185,9 @@ export async function mount(container, ctx) {
         'BOT_PROMPT_MODE',
         'UNSEEN_WINDOW_ENABLED',
         'GROUP_UNSEEN_MAX',
+        'GROUP_UNSEEN_MAX_CHARS',
         'GROUP_HISTORY_COUNT',
+        'PROMPT_V4_MAX_CHARS',
       ]);
       const rolloverFields = pickByKeys([
         'ROLLOVER_TURNS',
@@ -1169,6 +1196,7 @@ export async function mount(container, ctx) {
         'ROLLOVER_FORCE_CTX',
         'ROLLOVER_IDLE_SECS',
         'ROLLOVER_SUMMARY_MAX_CHARS',
+        'ROLLOVER_HANDOFF_RAW_LINES',
       ]);
       const routerFields = pickByKeys([
         'BOT_ROUTER_URL',
@@ -1184,7 +1212,7 @@ export async function mount(container, ctx) {
       html = `
         <div class="stack-lg">
           ${renderFieldsCard('聊天模型与思考强度', '选择对话模型系列并调节群聊常规对话与管理员复杂任务的思考深度（即时热生效）', [...chatModelFields, ...thoughtFields, ...extraReasoning])}
-          ${renderFieldsCard('提示词模式与未读窗口历史', '控制 V4 提示词模式与每轮注入的未读群聊窗口上限', promptFields)}
+          ${renderFieldsCard('提示词模式与未读窗口历史', '控制 V4 提示词模式与每轮注入的未读群聊窗口条数、字数上限', promptFields)}
           <div class="alert-banner">
             <div class="row-sm text-sm text-secondary">
               <span class="text-accent">${createIcon('cpu', 15)}</span>
@@ -1198,11 +1226,21 @@ export async function mount(container, ctx) {
         </div>
       `;
     } else if (activeTab === 'memory_cfg') {
-      const commonFields = allFields.filter((f) => f.tab === 'memory_cfg' && !f.advanced);
-      const advFields = allFields.filter((f) => f.tab === 'memory_cfg' && f.advanced);
+      const gsFields = pickByKeys(GROUP_STATE_KEYS);
+      const gsKeys = new Set(GROUP_STATE_KEYS);
+      const commonFields = allFields.filter((f) => f.tab === 'memory_cfg' && !f.advanced && !gsKeys.has(f.key));
+      const advFields = allFields.filter((f) => f.tab === 'memory_cfg' && f.advanced && !gsKeys.has(f.key));
       html = `
         <div class="stack-lg">
           ${renderFieldsCard('常用记忆与会话生命周期', '开关长期记忆、群共享记忆、Sleep 整理，以及上下文自动压缩软/硬上限与进程回收', commonFields, 'memory_recall')}
+          <div class="alert-banner">
+            <div class="row-sm text-sm text-secondary">
+              <span class="text-accent">${createIcon('users', 15)}</span>
+              <span>想看旁观者记下了什么、被闸门拦下了什么，或者回滚某一批？</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="set-goto-gstate">查看群状态 →</button>
+          </div>
+          ${renderFieldsCard('群状态与自我记忆', '每轮按在场的人拼入成员卡、群梗、未完的事和别人对哈基米的说法；后台旁观者负责写入，自我记忆每周修剪（全部即时热生效）', gsFields)}
           <details class="card accordion-card">
             <summary>
               <div>
@@ -1237,10 +1275,18 @@ export async function mount(container, ctx) {
       const problems = Array.isArray(consistency.problems) ? consistency.problems : [];
       const idFields = pickByKeys([
         'BOT_QQ_ID',
+        'BOT_NAME',
         'ADMIN_QQ_IDS',
+        'BOT_OWNER_QQ',
+        'BOT_OWNER_NAME',
+        'BOT_SELF_CORE',
         'GROUP_WHITELIST_ENABLED',
         'GROUP_WHITELIST_IDS',
         'IGNORED_BOT_QQ_IDS',
+        'PEER_BOT_QQ_IDS',
+        'PEER_BOT_NAMES',
+        'PEER_BOT_WAKE_PER_HOUR',
+        'PEER_BOT_WAKE_COOLDOWN_SECS',
         'UPSTREAM_ERROR_REPLY',
       ]);
       const connFields = pickByKeys([
@@ -1277,7 +1323,7 @@ export async function mount(container, ctx) {
       html = `
         <div class="stack-lg">
           ${consistencyHtml}
-          ${renderFieldsCard('身份、管理员与群白名单', '配置机器人 QQ、管理员白名单、群聊白名单与忽略的其他机器人', idFields)}
+          ${renderFieldsCard('身份、主人与群白名单', '配置机器人 QQ、管理员与主人、只读自我设定、群聊白名单，以及要忽略或要认出来的其他机器人', idFields)}
           ${renderFieldsCard('NapCat 连接、端口与保护超时', '修改端口或连接地址后需重启对应服务生效', [...connFields, ...extraSys])}
           ${renderFieldsCard('本地运行路径（只读）', '出于安全限制，可执行文件与工作目录路径仅支持在本地 bot.env 中手动修改', pathFields)}
           <details class="card accordion-card">
@@ -1413,6 +1459,9 @@ export async function mount(container, ctx) {
 
     body.querySelector('#set-goto-group-listening')?.addEventListener('click', () => {
       ctx.navigate('permissions', { tab: 'groups', sub: 'listening' });
+    });
+    body.querySelector('#set-goto-gstate')?.addEventListener('click', () => {
+      ctx.navigate('memory', { tab: 'gstate' });
     });
 
     // Standard inputs & switches

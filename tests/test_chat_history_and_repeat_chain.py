@@ -178,7 +178,7 @@ class TestChatHistory(IsolatedProjectMixin, unittest.TestCase):
         )
         self.assertTrue(res_msg["ok"])
         self.assertIn("今晚去吃火锅吗", res_msg["summary"])
-        self.assertIn(">>> ", res_msg["summary"])
+        self.assertIn("★ ", res_msg["summary"])  # new version marks the anchor with ★
 
         # Query action=around returns surrounding messages
         res_around = chat_history.run_query(

@@ -56,6 +56,7 @@ _DANGEROUS_ENV_KEYS = frozenset({
     "WEBUI_AUTH_TOKEN",
     "WEBUI_ALLOW_REMOTE",
     "WEBUI_NO_AUTH",
+    "WEBUI_REQUIRE_AUTH",
     "CC_MANAGEMENT_HOST",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
@@ -562,6 +563,50 @@ def atomic_write_text(path, content, mode=None):
     """Atomically write UTF-8 text to ``path`` (preserving mode or defaulting to 0o644)."""
     data = str(content).encode("utf-8")
     atomic_write_bytes(path, data, mode=mode)
+
+
+def update_keys(updates, path=None, *, transform=None, timeout=10.0):
+    """Rewrite only these keys in bot.env, keeping comments, order and mode 0o600.
+
+    Holds the same ``bot.env.lock`` as the WebUI, so the two never overwrite each other. With
+    ``transform`` (a function of the freshly parsed env returning the updates) the read and the
+    write happen under one lock. Returns the updates written ({} when nothing changed).
+    """
+    target = os.path.abspath(os.path.expanduser(str(path or ENV_FILE)))
+    with file_lock.file_lock(target + ".lock", exclusive=True, timeout=timeout):
+        current = parse_file(target)
+        wanted = dict(transform(dict(current)) if transform is not None else (updates or {}))
+        changed = {}
+        for k, v in wanted.items():
+            key = str(k)
+            if not _ENV_KEY_RE.match(key) or is_dangerous_env_key(key):
+                raise ValueError(f"refused env key: {key}")
+            val = str("" if v is None else v)
+            if current.get(key) != val:
+                changed[key] = val
+        if not changed:
+            return {}
+        lines = []
+        if os.path.isfile(target):
+            with open(target, "r", encoding="utf-8-sig") as f:
+                lines = f.readlines()
+        remaining = dict(changed)
+        out = []
+        for line in lines:
+            parsed = _parse_line(line)
+            if parsed and parsed[0] in remaining:
+                key = parsed[0]
+                prefix = "export " if line.lstrip().startswith("export ") else ""
+                out.append(f"{prefix}{key}={format_env_value(remaining.pop(key))}\n")
+            else:
+                out.append(line)
+        if remaining:
+            if out and not out[-1].endswith("\n"):
+                out[-1] += "\n"
+            for key, val in remaining.items():
+                out.append(f"{key}={format_env_value(val)}\n")
+        atomic_write_text(target, "".join(out), mode=0o600)
+        return changed
 
 
 # ---------------------------------------------------------------------------

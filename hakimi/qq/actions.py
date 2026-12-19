@@ -10,7 +10,7 @@ import secrets
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 from hakimi.infra import env as _env
 from hakimi.infra import outbound_protocol as _outbound
@@ -31,6 +31,18 @@ _STANDALONE_SPLIT_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _REPLY_CQ_ID_RE = re.compile(r"^\[CQ:reply,id=(-?[0-9]{1,20})\]$")
+_LEADING_REPLY_CQ_RE = re.compile(r"^\s*\[CQ:reply,id=-?[0-9]{1,20}\]")
+
+
+def _strip_reply_segment(message: Any) -> Any:
+    """Return ``message`` without its quote segment, or ``None`` when it carried no quote."""
+    if isinstance(message, str):
+        stripped = _LEADING_REPLY_CQ_RE.sub("", message, count=1)
+        return stripped if stripped != message and stripped.strip() else None
+    if isinstance(message, list):
+        kept = [seg for seg in message if not (isinstance(seg, dict) and seg.get("type") == "reply")]
+        return kept if kept and len(kept) != len(message) else None
+    return None
 
 
 def _log(msg: str) -> None:
@@ -162,6 +174,7 @@ class OutboundActionEngine:
         napcat: _onebot.NapCatHTTPClient,
         *,
         bot_qq_id: str = "",
+        bot_name: str = "",
         bot_msg_ids: Optional[Union[BotMsgIdRing, Set[str]]] = None,
         runtime_db_path: Optional[str] = None,
         project_dir: str = _env.PROJECT_DIR,
@@ -169,6 +182,7 @@ class OutboundActionEngine:
     ) -> None:
         self.napcat = napcat
         self.bot_qq_id = str(bot_qq_id or "").strip()
+        self.bot_name = str(bot_name or "").strip()
         if isinstance(bot_msg_ids, BotMsgIdRing):
             self.bot_msg_ids: Union[BotMsgIdRing, Set[str]] = bot_msg_ids
         elif bot_msg_ids is None:
@@ -180,6 +194,11 @@ class OutboundActionEngine:
         self.runtime_db_path = runtime_db_path
         self.project_dir = os.path.abspath(os.path.expanduser(project_dir)) if project_dir else _env.PROJECT_DIR
         self._voice_sem = threading.BoundedSemaphore(max(1, int(max_voice_concurrency)))
+
+    def _resolve_bot_name(self, *, env: Optional[Mapping[str, Any]] = None) -> str:
+        if self.bot_name:
+            return self.bot_name
+        return _env.resolve_bot_name(env=env)
 
     def napcat_tuple_call(
         self,
@@ -211,6 +230,10 @@ class OutboundActionEngine:
         if not clean_txt:
             return
         mid = str(msg_id or f"out:{int(time.time() * 1000)}")
+        bot_display_name = (
+            _san.sanitize_untrusted_text(self._resolve_bot_name(), single_line=True, max_len=80)
+            or _env.DEFAULT_BOT_NAME
+        )
         try:
             _store_msgs.upsert_messages(
                 [{
@@ -218,7 +241,7 @@ class OutboundActionEngine:
                     "message_id": mid,
                     "ts": int(time.time()),
                     "user_id": self.bot_qq_id or "bot",
-                    "sender_name": "哈基米",
+                    "sender_name": bot_display_name,
                     "is_bot": 1,
                     "text": clean_txt[:4000],
                     "source": "bot_out",
@@ -232,10 +255,11 @@ class OutboundActionEngine:
         self,
         text: str,
         *,
-        nickname: str = "哈基米",
+        nickname: str = "",
         node_max_chars: int = 1200,
     ) -> List[Dict[str, Any]]:
         lim = max(300, int(node_max_chars or 1200))
+        eff_nick = str(nickname or "").strip() or self._resolve_bot_name()
         chunks: List[str] = []
         buf = ""
         for para in str(text).split("\n\n"):
@@ -250,7 +274,7 @@ class OutboundActionEngine:
             {
                 "type": "node",
                 "data": {
-                    "name": nickname or "哈基米",
+                    "name": eff_nick,
                     "uin": self.bot_qq_id or "10000",
                     # Always wrap node content as a canonical OneBot v11 plain-text segment array
                     # so NapCat renders it literally and NEVER interprets any [CQ:...] substring!
@@ -267,7 +291,7 @@ class OutboundActionEngine:
         is_group: bool,
         group_id: str,
         user_id: str,
-        nickname: str = "哈基米",
+        nickname: str = "",
         node_max_chars: int = 1200,
         nodes: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
@@ -323,7 +347,7 @@ class OutboundActionEngine:
             )
             min_lines = _env.safe_int(eff_env.get("FORWARD_MIN_LINES"), 12, min_val=3)
             node_max = _env.safe_int(eff_env.get("FORWARD_NODE_MAX_CHARS"), 800, min_val=300)
-            fwd_nick = str(eff_env.get("FORWARD_NICKNAME") or "哈基米").strip() or "哈基米"
+            fwd_nick = str(eff_env.get("FORWARD_NICKNAME") or "").strip() or self._resolve_bot_name(env=eff_env)
             line_cnt = message.count("\n") + 1
             fwd_perm_ok = (
                 _plugins.is_enabled("long_msg_forward")
@@ -452,7 +476,7 @@ class OutboundActionEngine:
                 is_group=is_group,
                 group_id=group_id,
                 user_id=user_id,
-                nickname=delivery.get("fwd_nick") or "哈基米",
+                nickname=delivery.get("fwd_nick") or self._resolve_bot_name(),
                 node_max_chars=int(delivery.get("node_max") or 800),
                 nodes=delivery.get("nodes"),
             )
@@ -500,6 +524,17 @@ class OutboundActionEngine:
             res = self.napcat.send_private_msg(user_id, filtered)
 
         ok = res.get("status") == "ok" or res.get("retcode") == 0
+        if not ok and res.get("retcode") not in (None, -1):
+            # NapCat definitively rejected it (not a transport timeout that may have sent anyway):
+            # a stale/unresolvable quote target must never swallow the whole reply -> retry once unquoted
+            unquoted = _strip_reply_segment(filtered)
+            if unquoted is not None:
+                filtered = unquoted
+                if is_group:
+                    res = self.napcat.send_group_msg(group_id, filtered)
+                else:
+                    res = self.napcat.send_private_msg(user_id, filtered)
+                ok = res.get("status") == "ok" or res.get("retcode") == 0
         mid = str((res.get("data") or {}).get("message_id") or "") if isinstance(res.get("data"), dict) else ""
         if ok:
             rendered = (

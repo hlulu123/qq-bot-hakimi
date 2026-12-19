@@ -281,6 +281,16 @@ def resolve_internal_ipc_secret(*, fallback_napcat: bool = True, env: Optional[M
     return ""
 
 
+DEFAULT_BOT_NAME = "及其猫"
+
+
+def resolve_bot_name(*, env: Optional[Mapping[str, str]] = None, default: str = DEFAULT_BOT_NAME) -> str:
+    """Return configured bot display name (``BOT_NAME``), falling back to ``default``."""
+    src = snapshot_env() if env is None else env
+    raw = str(src.get("BOT_NAME") or "").strip()
+    return raw or str(default or DEFAULT_BOT_NAME)
+
+
 def resolve_core_engine(env: Optional[Mapping[str, str]] = None) -> str:
     """Return active engine mode: ``'native'`` or ``'cc_connect'`` (authoritative default: ``'native'``)."""
     src = snapshot_env() if env is None else env

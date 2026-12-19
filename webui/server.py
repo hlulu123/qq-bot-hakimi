@@ -404,15 +404,14 @@ class HajimiHTTPServer(ThreadingHTTPServer):
         self.is_loopback_bind = is_loopback
         self.allow_remote = remote_allowed
 
-        # Non-loopback bindings ALWAYS enforce token authentication (WEBUI_NO_AUTH is ignored).
+        # Non-loopback bindings ALWAYS enforce token authentication.
+        # Loopback bindings default to no login token; set WEBUI_REQUIRE_AUTH=1 to turn it back on.
         if not is_loopback:
             self.require_auth = True
         elif require_auth is not None:
             self.require_auth = bool(require_auth)
-        elif _is_truthy_env("WEBUI_NO_AUTH"):
-            self.require_auth = False
         else:
-            self.require_auth = True
+            self.require_auth = _is_truthy_env("WEBUI_REQUIRE_AUTH")
 
         if auth_token is not None:
             self.auth_token = str(auth_token).strip()
@@ -2193,6 +2192,79 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                         gmap = services.napcat_get_group_list().get("group_map", {})
                         return self._send_ok(stores.update_group_memory(gid, body, group_map=gmap))
 
+                # --- Window summaries (session_handoffs): edit / delete after a correction ---
+                if len(parts) == 2 and parts[0] == "handoffs":
+                    if method == "PUT":
+                        body = self._read_json_body()
+                        return self._send_ok(stores.update_session_handoff(parts[1], body))
+                    if method == "DELETE":
+                        self._read_json_body(allow_empty=True)
+                        return self._send_ok(stores.delete_session_handoff(parts[1]))
+
+                # --- Group state (群状态: member cards / memes / open items / claims / self notes) ---
+                if parts == ["gstate"] and method == "GET":
+                    gmap = services.napcat_get_group_list().get("group_map", {})
+                    return self._send_ok(
+                        stores.list_group_state(
+                            chat_key=qs.get("chat_key", [""])[0],
+                            block=qs.get("block", [""])[0],
+                            status=qs.get("status", ["active"])[0] or "active",
+                            member_uid=qs.get("member_uid", [""])[0],
+                            q=qs.get("q", [""])[0],
+                            limit=_parse_int_param(qs.get("limit", ["300"])[0], 300, min_val=1, max_val=1000),
+                            group_map=gmap,
+                        )
+                    )
+
+                if parts == ["gstate", "ops"] and method == "GET":
+                    return self._send_ok(
+                        stores.list_group_state_ops(
+                            chat_key=qs.get("chat_key", [""])[0],
+                            limit=_parse_int_param(qs.get("limit", ["40"])[0], 40, min_val=1, max_val=200),
+                        )
+                    )
+
+                if parts == ["gstate", "undo"] and method == "POST":
+                    body = self._read_json_body()
+                    if not isinstance(body, dict):
+                        raise stores.StoreError("请求体必须是 JSON 对象")
+                    return self._send_ok(stores.undo_group_state_batch(body.get("batch", "")))
+
+                if parts == ["gstate", "undo-member"] and method == "POST":
+                    body = self._read_json_body()
+                    if not isinstance(body, dict):
+                        raise stores.StoreError("请求体必须是 JSON 对象")
+                    return self._send_ok(
+                        stores.undo_group_state_member(
+                            body.get("chat_key", ""),
+                            body.get("member_uid", ""),
+                            since_days=body.get("since_days", 0),
+                        )
+                    )
+
+                if parts == ["gstate", "prune-self"] and method == "POST":
+                    self._read_json_body(allow_empty=True)
+                    return self._send_ok(stores.prune_group_state_self())
+
+                if len(parts) == 3 and parts[0] == "gstate" and parts[1] == "items" and method == "POST":
+                    body = self._read_json_body()
+                    if not isinstance(body, dict):
+                        raise stores.StoreError("请求体必须是 JSON 对象")
+                    return self._send_ok(stores.update_group_state_item(parts[2], body.get("action", "")))
+
+                # --- Other bots the curator nominated (confirm → PEER_BOT_QQ_IDS) ---
+                if parts == ["gstate", "bots"] and method == "GET":
+                    gmap = services.napcat_get_group_list().get("group_map", {})
+                    return self._send_ok(stores.list_peer_bot_candidates(group_map=gmap))
+
+                if len(parts) == 3 and parts[0] == "gstate" and parts[1] == "bots" and method == "POST":
+                    body = self._read_json_body()
+                    if not isinstance(body, dict):
+                        raise stores.StoreError("请求体必须是 JSON 对象")
+                    return self._send_ok(
+                        stores.decide_peer_bot_candidate(parts[2], body.get("action", ""), name=body.get("name", ""))
+                    )
+
                 if parts == ["conflicts"] and method == "GET":
                     return self._send_ok(stores.list_memory_conflicts())
 
@@ -2277,7 +2349,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     scope = body.get("scope", "public") if isinstance(body, dict) else "public"
                     return self._send_ok(stores.trigger_consolidation(uid, scope=scope))
 
-                if len(parts) == 1 and parts[0] not in ("groups", "conflicts", "maintenance", "items", "dlq", "tombstones"):
+                if len(parts) == 1 and parts[0] not in ("groups", "conflicts", "maintenance", "items", "dlq", "tombstones", "gstate"):
                     uid = parts[0]
                     if method == "GET":
                         gmap = services.napcat_get_group_list().get("group_map", {})
@@ -2433,8 +2505,14 @@ def run_server(host=None, port=None, allow_remote=None):
     auth_desc = (
         f"已开启令牌鉴权（令牌文件: {server.auth_token_path}）"
         if server.require_auth and server.auth_token_path
-        else ("已开启令牌鉴权（WEBUI_AUTH_TOKEN）" if server.require_auth else "已通过 WEBUI_NO_AUTH=1 关闭本地鉴权")
+        else ("已开启令牌鉴权（WEBUI_AUTH_TOKEN）" if server.require_auth else "本机访问免登录（需要令牌时设置 WEBUI_REQUIRE_AUTH=1）")
     )
+    if not server.require_auth:
+        # Drop the stale token file so `bot_runner webui open` stops attaching a useless one-time code.
+        try:
+            os.remove(_get_webui_token_path())
+        except OSError:
+            pass
 
     print("==========================================", flush=True)
     print("  QQ 机器人「哈基米」本地 Web 控制台", flush=True)

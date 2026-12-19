@@ -142,7 +142,9 @@ class TestSecurityFixes(IsolatedProjectMixin, unittest.TestCase):
         self.assertNotIn("NAPCAT_TOKEN", wb.get("env") or {})
 
         # 2. Live ephemeral HajimiHTTPServer Host + Auth + Origin/CSRF + Content-Type checks
-        srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
+        srv = webui_server.HajimiHTTPServer(
+            ("127.0.0.1", 0), webui_server.HajimiRequestHandler, require_auth=True
+        )
         self.assertTrue(srv.require_auth)
         self.assertTrue(srv.auth_token)
         port = srv.server_address[1]

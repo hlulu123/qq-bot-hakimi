@@ -458,7 +458,9 @@ class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
         self._teardown_isolated_files()
 
     def test_webui_permissions_http_crud_and_partial_update(self):
-        srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
+        srv = webui_server.HajimiHTTPServer(
+            ("127.0.0.1", 0), webui_server.HajimiRequestHandler, require_auth=True
+        )
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()

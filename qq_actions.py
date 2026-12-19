@@ -272,7 +272,7 @@ def build_action_prompt_block(
             denied_names.append("@全体成员")
 
     if _ok("reply_quote"):
-        allowed_specs.append("引用回复：`[[QQ:reply msg_id=消息ID]]`（放在回复最前面，仅在上下文交错需要指明回复哪条时使用）")
+        allowed_specs.append("引用回复：`[[QQ:reply msg_id=消息ID]]`（放在回复或某一段的最前面，每段一条；本群任何带编号的消息都能引，包括翻记录翻到的旧消息和群状态里 #编号 的原话，适合翻旧账、接旧梗或指明回哪条）")
     else:
         denied_names.append("引用回复")
 
@@ -776,6 +776,18 @@ def _verify_msg_in_chat(msg_id_str, is_group, group_id, dm_user_id, bot_qq_id, c
         return True, data, ""
 
 
+def _local_archive_has_msg(chat_key, msg_id, runtime_db_path=None):
+    """True iff ``msg_id`` exists in the local history archive under exactly ``chat_key`` (fail-closed)."""
+    if not chat_key or chat_key in ("g:", "dm:"):
+        return False
+    try:
+        import chat_history as _ch
+
+        return _ch.lookup_message_local(chat_key, msg_id, db_path=runtime_db_path) is not None
+    except Exception:
+        return False
+
+
 def _find_last_bot_msg_id(is_group, group_id, dm_user_id, bot_qq_id, call_api):
     if not bot_qq_id:
         return None
@@ -1222,6 +1234,13 @@ def plan_model_output(
             if not reply_cq:
                 if mid not in trusted_mids:
                     ok_msg, _mobj, err = _verify_msg_in_chat(mid, is_group, gid, uid, bot_qq, call_api)
+                    # NapCat could not resolve it (old/expired/timeout) -> accept ONLY if the local
+                    # archive has this exact id under the CURRENT chat_key. A NapCat answer saying the
+                    # message belongs to another chat is never overridden.
+                    if not ok_msg and str(err or "").startswith("查询消息失败") and _local_archive_has_msg(
+                        chat_key, mid, runtime_db_path
+                    ):
+                        ok_msg = True
                     if not ok_msg:
                         failed.append({"action": "reply_quote", "msg_id": mid, "reason": err})
                         _log(f"FAILED reply_quote msg_id={mid}: {err}")

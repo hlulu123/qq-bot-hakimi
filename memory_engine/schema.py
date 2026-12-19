@@ -798,6 +798,8 @@ def ensure_schema(
                 ("evidence_origin", "TEXT NOT NULL DEFAULT 'legacy_v3'"),
                 ("distinct_sessions_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("retracted_at", "INTEGER NOT NULL DEFAULT 0"),
+                # event chains: the memory this one follows (起因→经过→结果); '' = none
+                ("follows_id", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in memory_cols:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_ddl}")
@@ -825,6 +827,8 @@ def ensure_schema(
                 "CREATE INDEX IF NOT EXISTS idx_raw_messages_event_uid ON raw_messages(event_uid)",
                 "CREATE INDEX IF NOT EXISTS idx_memories_wiki_status ON memories(status, wiki_version)",
                 "CREATE INDEX IF NOT EXISTS idx_memories_lineage ON memories(root_lineage_id)",
+                "CREATE INDEX IF NOT EXISTS idx_memories_follows ON memories(follows_id)",
+                "CREATE INDEX IF NOT EXISTS idx_memories_superseded_by ON memories(superseded_by)",
                 "CREATE INDEX IF NOT EXISTS idx_raw_messages_ts ON raw_messages(ts)",
                 "CREATE INDEX IF NOT EXISTS idx_recall_traces_created_at ON recall_traces(created_at)",
                 "CREATE INDEX IF NOT EXISTS idx_audit_logs_action_ts ON audit_logs(action, created_at)",

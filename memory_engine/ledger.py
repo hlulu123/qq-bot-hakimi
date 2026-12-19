@@ -5451,6 +5451,95 @@ def soft_delete_memory(
     return _run_with_conn(conn, db_path, _op)
 
 
+PEER_SWEEP_ACTOR = "peer_bot_sweep"
+PEER_SWEEP_META_KEY = "peer_bot_sweep:peers"
+
+
+def _memory_speaker_kinds(
+    c: sqlite3.Connection, source_ids: Sequence[Any], peers: frozenset[str] | set[str], bot_qq: str,
+) -> set[str] | None:
+    """Who said a memory's source lines: {'human','peer','self'}; ``None`` if any source is missing."""
+    ids = list(dict.fromkeys(str(x).strip() for x in (source_ids or ()) if str(x or "").strip()))
+    if not ids:
+        return None
+    kinds: set[str] = set()
+    for ev in ids:
+        if ev.startswith("raw:") and ev[4:].isdigit():
+            row = c.execute("SELECT role, sender_uid FROM raw_messages WHERE id = ?", (int(ev[4:]),)).fetchone()
+        else:
+            row = c.execute("SELECT role, sender_uid FROM raw_messages WHERE event_uid = ?", (ev,)).fetchone()
+        if row is None:
+            return None
+        role = str(row[0] or "user").strip().lower()
+        uid = normalize.sanitize_uid(row[1])
+        if role != "user" or (bot_qq and uid == bot_qq) or uid.lower() == "bot":
+            kinds.add("self")
+        elif uid in peers:
+            kinds.add("peer")
+        else:
+            kinds.add("human")
+    return kinds
+
+
+def sweep_other_bot_memories(
+    *,
+    db_path: str | None = None,
+    peer_uids: Iterable[str] | None = None,
+    bot_qq: str = "",
+    now_ts: int | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Soft-delete active memories whose only evidence is other bots' lines (no person ever said it).
+
+    Runs when ``PEER_BOT_QQ_IDS`` changed since the last sweep (or ``force``). Memories it removed
+    earlier come back once their sources are no longer bot-only (a person taken off the list)."""
+    peers = frozenset(
+        normalize.sanitize_uid(x) for x in (firewall.peer_bot_uids() if peer_uids is None else peer_uids)
+    ) - {""}
+    sig = ",".join(sorted(peers))
+    eff_bot = _effective_bot_qq(bot_qq)
+    now = db.now_ts() if now_ts is None else db.parse_ts(now_ts, db.now_ts())
+
+    def _op(c: sqlite3.Connection) -> dict[str, Any]:
+        if not force and db.get_meta(c, PEER_SWEEP_META_KEY, "\x00") == sig:
+            return {"ok": True, "skipped": "unchanged", "swept": [], "restored": []}
+        swept: list[str] = []
+        restored: list[str] = []
+        if peers:
+            rows = c.execute(
+                "SELECT id, source_event_ids_json FROM memories WHERE status = 'active' "
+                "AND source_event_ids_json NOT IN ('', '[]')"
+            ).fetchall()
+            for mid, src in rows:
+                kinds = _memory_speaker_kinds(c, db.json_loads_safe(src, []), peers, eff_bot)
+                if kinds and "peer" in kinds and "human" not in kinds:
+                    swept.append(str(mid))
+        back_rows = c.execute(
+            "SELECT id, source_event_ids_json, history_json FROM memories WHERE status = 'deleted' "
+            "AND history_json LIKE ?", (f"%{PEER_SWEEP_ACTOR}%",),
+        ).fetchall()
+        for mid, src, hist in back_rows:
+            last = (db.json_loads_safe(hist, []) or [{}])[-1]
+            if not (isinstance(last, dict) and last.get("actor") == PEER_SWEEP_ACTOR):
+                continue
+            kinds = _memory_speaker_kinds(c, db.json_loads_safe(src, []), peers, eff_bot)
+            if kinds is not None and not ("peer" in kinds and "human" not in kinds):
+                restored.append(str(mid))
+        if dry_run:
+            return {"ok": True, "dry_run": True, "swept": swept, "restored": restored}
+        for mid in swept:
+            soft_delete_memory(c, mid, now_ts=now, actor=PEER_SWEEP_ACTOR, reason="other_bot_only_evidence")
+        restored = [
+            mid for mid in restored
+            if restore_memory(c, mid, now_ts=now, actor=PEER_SWEEP_ACTOR).get("ok")
+        ]
+        db.set_meta(c, PEER_SWEEP_META_KEY, sig, now)
+        return {"ok": True, "swept": swept, "restored": restored}
+
+    return _run_with_conn(None, db_path, _op)
+
+
 def retract_memory(
     conn: sqlite3.Connection | None = None,
     mem_id: str = "",
@@ -8398,6 +8487,27 @@ def delete_user(
             (f"consolidate_fail:{dm_scope}", f"consolidate_fail:{private_key}"),
         )
 
+        # 6b. Group state (gs_items / gs_ops): this person's cards, promises, claims and memes are erased;
+        # the op log keeps only that something was erased, not what.
+        deleted_gs_items = 0
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gs_items'").fetchone():
+            gs_ids = [int(r[0]) for r in c.execute("SELECT id FROM gs_items WHERE member_uid = ?", (clean_uid,))]
+            for i in range(0, len(gs_ids), 400):
+                chunk = gs_ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                c.execute(f"UPDATE gs_ops SET before_json='', after_json='' WHERE item_id IN ({ph})", chunk)
+                c.execute(f"DELETE FROM gs_items WHERE id IN ({ph})", chunk)
+            c.execute(
+                "UPDATE gs_ops SET after_json='' WHERE (op='reject' OR op LIKE 'bot\\_%' ESCAPE '\\') "
+                "AND after_json LIKE ?",
+                (f'%"{clean_uid}"%',),
+            )
+            deleted_gs_items = len(gs_ids)
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_bot_candidates'").fetchone():
+            # Other-bot nominations quote someone's words: drop the person's own row, blank quotes they said.
+            c.execute("DELETE FROM peer_bot_candidates WHERE uid = ?", (clean_uid,))
+            c.execute("UPDATE peer_bot_candidates SET quote='', msg_id='', said_by='' WHERE said_by = ?", (clean_uid,))
+
         # 7. Watermark + deletion generation bump + audit
         db.record_user_deleted_watermark(c, clean_uid, now)
         gen = int(db.parse_ts(db.get_meta(c, db.USER_MEMORY_DELETE_GENERATION, "0"), 0))
@@ -8415,6 +8525,7 @@ def delete_user(
                 "deleted_relations": max(0, int(cur_rel.rowcount or 0)),
                 "deleted_tombstones": max(0, int(cur_tomb.rowcount or 0)),
                 "deleted_group_members": max(0, int(cur_gm.rowcount or 0)),
+                "deleted_group_state_items": deleted_gs_items,
                 "deleted_dm_handoffs": deleted_dm_handoffs,
                 "deleted_group_handoffs": deleted_group_handoffs,
                 "deleted_raw_messages": deleted_raw_total,

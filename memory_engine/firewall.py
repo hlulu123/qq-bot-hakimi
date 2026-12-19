@@ -852,6 +852,21 @@ def is_polite_ack(text: str) -> bool:
     return (not s) or (len(s) <= 18 and bool(_POLITE_ACK_RE.match(s)))
 
 
+# A person fixing a fact ("记错了，是欠你两百万" / "不是小红的，是小明的"). These look like
+# "echo then deny" to the anti-poisoning rules, so they are recognised up front and let through.
+_HUMAN_CORRECTION_RE = re.compile(
+    r"(?:你?(?:又|还|也)?记错了?|搞错了|弄错了|说错了|写错了|记反了?|搞反了|认错人|张冠李戴|"
+    r"纠正一下|更正一下|其实是|实际上是|明明是|"
+    r"不是[^，,。！？!?\s]{1,12}[，,、\s]*(?:而|那)?是(?!不是))"
+)
+
+
+def is_human_correction_message(text: str) -> bool:
+    """True if a message plainly corrects an earlier claim (memory or bot statement)."""
+    norm = normalize.strip_invisible_and_nfkc(str(text or ""))
+    return bool(norm) and bool(_HUMAN_CORRECTION_RE.search(norm))
+
+
 def has_correction_cue(text: str) -> bool:
     """Return True if text contains a deterministic negation or explicit-correction cue (MEM-C2)."""
     if not text:
@@ -859,7 +874,11 @@ def has_correction_cue(text: str) -> bool:
     norm = normalize.strip_invisible_and_nfkc(text)
     if not norm:
         return False
-    return bool(tokenizer.has_negation_cue(norm) or _EXPLICIT_CORRECTION_RE.search(norm))
+    return bool(
+        tokenizer.has_negation_cue(norm)
+        or _EXPLICIT_CORRECTION_RE.search(norm)
+        or _HUMAN_CORRECTION_RE.search(norm)
+    )
 
 
 def normalize_for_span(text: str) -> str:
@@ -1900,6 +1919,20 @@ def _candidate_grounded_novel_units(
 # 3. Fail-Closed Multi-Span Verbatim Evidence Verification (Rule 1)
 # ---------------------------------------------------------------------------
 
+_PEER_BOT_CACHE: dict[str, frozenset[str]] = {}
+
+
+def peer_bot_uids() -> frozenset[str]:
+    """Other bots listed in ``PEER_BOT_QQ_IDS``: their lines are never memory evidence."""
+    raw = db.get_env_str("PEER_BOT_QQ_IDS", "")
+    hit = _PEER_BOT_CACHE.get(raw)
+    if hit is None:
+        hit = frozenset(u for u in (db.sanitize_uid(x) for x in re.split(r"[,，;\s]+", raw)) if u)
+        _PEER_BOT_CACHE.clear()
+        _PEER_BOT_CACHE[raw] = hit
+    return hit
+
+
 def _is_non_bot_user_msg(msg: dict[str, Any], bot_qq: str = "") -> bool:
     if not isinstance(msg, dict):
         return False
@@ -1910,6 +1943,8 @@ def _is_non_bot_user_msg(msg: dict[str, Any], bot_qq: str = "") -> bool:
     if not suid or suid.lower() == "bot":
         return False
     if bot_qq and suid == bot_qq:
+        return False
+    if suid in peer_bot_uids():
         return False
     return True
 
@@ -3392,11 +3427,16 @@ def evaluate_write_firewall(
 
     # Core memory ops: add, reinforce, supersede, end
     is_end_or_retract = op_t == "end" or retract_false_claim or bool(clean_op.get("retract_false_claim"))
-    span_info = _run_verify("" if op_t == "end" else cand_text, allow_meta_denial=(op_t == "end"))
+    # A correction necessarily says "X is wrong"; don't read that as echo-and-deny / meta-denial.
+    # Causal classification below still requires a real correction cue + new information.
+    is_correction_op = pm == "explicit_correction" and op_t in ("add", "supersede", "reinforce")
+    span_info = _run_verify(
+        "" if op_t == "end" else cand_text, allow_meta_denial=(op_t == "end" or is_correction_op)
+    )
     if not span_info["verified"]:
         return _reject(str(span_info.get("reason") or "unverified_evidence_spans"))
     if (span_info["has_sarcasm_cue"] and eff_kind != "joke") or (
-        op_t != "end" and span_info.get("has_meta_denial")
+        op_t != "end" and not is_correction_op and span_info.get("has_meta_denial")
     ):
         return _reject("sarcasm_cue_detected")
 

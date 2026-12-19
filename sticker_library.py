@@ -2210,7 +2210,7 @@ def search_top_k(
 
     q_feat = _prepare_query_features(raw_q)
 
-    # Resolve query vector: reuse supplied embedding if valid; otherwise embed once with short timeout
+    # Resolve query vector: reuse supplied embedding if valid; otherwise embed once (bounded wait)
     q_vec = _is_valid_vector(query_embedding)
     if q_vec is None:
         if embed_fn is not None:
@@ -2225,7 +2225,9 @@ def search_top_k(
                 from memory_engine import embedder as _embedder
 
                 if _embedder.is_enabled():
-                    q_vec = _is_valid_vector(_embedder.embed_text(raw_q, timeout=0.6))
+                    q_vec = _is_valid_vector(
+                        _embedder.embed_text(raw_q, timeout=_embedder.get_query_timeout())
+                    )
             except Exception:
                 q_vec = None
 

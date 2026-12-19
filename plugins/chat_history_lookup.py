@@ -13,8 +13,9 @@ class ChatHistoryLookupPlugin(BotPlugin):
     category = "memory"
     order = 50
     description = (
-        "允许模型使用 [[QQ:history ...]] 指令自行搜索或往前翻阅本会话历史记录（最多 3 轮追查）。"
-        "关闭后每轮立省约 560~690 字指令提示词，并彻底消除多轮内部翻查调用。"
+        "允许模型通过本地只读 MCP `qq_lookup`（或 `[[QQ:history ...]]` 回退）全库 IDF 检索当前会话历史记录、"
+        "按最早/最新排序翻页并展开任意消息前后上下文（默认单轮上限 5 次，零命中自动退还最多 2 次）。"
+        "关闭后可消除历史翻查提示词与检索调用。"
     )
     author = "内置"
     builtin = True
@@ -26,12 +27,12 @@ class ChatHistoryLookupPlugin(BotPlugin):
     related_views = ("permissions", "config")
 
     token_impact = {
-        "level": "very_high",
-        "per_turn_tokens": 410,
-        "per_session_tokens": 155,
+        "level": "medium",
+        "per_turn_tokens": 85,
+        "per_session_tokens": 110,
         "background_llm": False,
         "extra_turns": True,
-        "summary": "每轮必注约 350~530 tokens 翻查说明；触发时额外消耗 1~3 整轮及最高 10k tokens",
+        "summary": "V4 目录仅注约 85 tok 精简提示；触发按需检索时额外拉取 ≤1100 字原文片段",
     }
 
     settings_schema = (
