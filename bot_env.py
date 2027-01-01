@@ -1049,8 +1049,161 @@ def hidden_popen_kwargs(detached=False):
     return {"creationflags": flags} if flags else {}
 
 
+_CODEBUDDY_BIN_NAMES = ("codebuddy", "cbc", "codebuddy-code", "workbuddy")
+
+
+def is_codebuddy_bin_path(bin_path):
+    """Return True if ``bin_path`` looks like a CodeBuddy / WorkBuddy CLI binary."""
+    base = os.path.basename(str(bin_path or "").strip()).lower()
+    if not base:
+        return False
+    stem = os.path.splitext(base)[0]
+    return stem in _CODEBUDDY_BIN_NAMES or "codebuddy" in stem or "workbuddy" in stem
+
+
+def is_agy_bin_path(bin_path):
+    """Return True if ``bin_path`` looks like an Antigravity CLI binary."""
+    base = os.path.basename(str(bin_path or "").strip()).lower()
+    if not base:
+        return False
+    stem = os.path.splitext(base)[0]
+    return stem in ("agy", "agy-pinned", "antigravity") or "antigravity" in stem or stem.startswith("agy")
+
+
+def resolve_backend(explicit_bin="", env=None):
+    """Return active ACP backend: ``'agy'`` (default) or ``'codebuddy'``."""
+    if explicit_bin and env is None:
+        if is_codebuddy_bin_path(explicit_bin):
+            return "codebuddy"
+        if is_agy_bin_path(explicit_bin):
+            return "agy"
+        return "agy"
+
+    live = _live_env() if env is None else env
+    raw_be = str(live.get("BOT_BACKEND") or "").strip().lower()
+    if raw_be in ("codebuddy", "workbuddy", "cb", "wb"):
+        return "codebuddy"
+    if raw_be in ("agy", "antigravity", "gemini"):
+        return "agy"
+    if explicit_bin:
+        if is_codebuddy_bin_path(explicit_bin):
+            return "codebuddy"
+        if is_agy_bin_path(explicit_bin):
+            return "agy"
+        return "agy"
+    if str(live.get("CODEBUDDY_BIN") or live.get("WORKBUDDY_BIN") or "").strip():
+        return "codebuddy"
+    raw_agy = str(live.get("AGY_BIN") or "").strip()
+    if raw_agy:
+        return "codebuddy" if is_codebuddy_bin_path(raw_agy) else "agy"
+    if raw_be == "auto":
+        env_path = build_subprocess_env().get("PATH", "")
+        if shutil.which("agy", path=env_path):
+            return "agy"
+        for name in ("codebuddy", "cbc", "codebuddy-code"):
+            if shutil.which(name, path=env_path):
+                return "codebuddy"
+    return "agy"
+
+
+def is_codebuddy_backend(explicit_bin="", env=None):
+    return resolve_backend(explicit_bin=explicit_bin, env=env) == "codebuddy"
+
+
+_CODEBUDDY_PASSTHROUGH_ENV_KEYS = frozenset({
+    "CODEBUDDY_API_KEY",
+    "CODEBUDDY_AUTH_TOKEN",
+    "CODEBUDDY_BASE_URL",
+    "CODEBUDDY_MODEL",
+    "CODEBUDDY_CONFIG_DIR",
+    "CODEBUDDY_INTERNET_ENVIRONMENT",
+    "WORKBUDDY_API_KEY",
+    "WORKBUDDY_BASE_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+})
+
+
+def inject_codebuddy_env(dst, env=None):
+    """Pass through CodeBuddy/WorkBuddy auth & proxy vars to a CodeBuddy ACP child process."""
+    src = _live_env() if env is None else env
+    for key in _CODEBUDDY_PASSTHROUGH_ENV_KEYS:
+        val = src.get(key)
+        if val is None or not str(val).strip():
+            val = os.environ.get(key)
+        if val is not None and str(val).strip():
+            dst[key] = str(val).strip()
+    return dst
+
+
+def resolve_codebuddy_bin(explicit=""):
+    """Locate the CodeBuddy / WorkBuddy Code CLI binary across macOS, Linux, and Windows."""
+    live = _live_env()
+    raw = (explicit or live.get("CODEBUDDY_BIN", "") or live.get("WORKBUDDY_BIN", "")).strip()
+    if not raw:
+        raw_agy = live.get("AGY_BIN", "").strip()
+        if raw_agy and is_codebuddy_bin_path(raw_agy):
+            raw = raw_agy
+    env_path = build_subprocess_env().get("PATH", "")
+
+    if raw:
+        expanded = os.path.expanduser(raw)
+        if _is_executable_file(expanded):
+            return expanded
+        found = shutil.which(raw, path=env_path)
+        if found:
+            return found
+
+    names = (
+        ("codebuddy.cmd", "codebuddy", "cbc.cmd", "cbc", "codebuddy-code.cmd", "codebuddy-code")
+        if os.name == "nt"
+        else ("codebuddy", "cbc", "codebuddy-code")
+    )
+    for name in names:
+        found = shutil.which(name, path=env_path)
+        if found:
+            return found
+
+    candidates = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if appdata:
+            candidates.append(os.path.join(appdata, "npm", "codebuddy.cmd"))
+        if local_app:
+            candidates.extend([
+                os.path.join(local_app, "codebuddy", "codebuddy.exe"),
+                os.path.join(local_app, "Programs", "codebuddy", "codebuddy.exe"),
+            ])
+    else:
+        candidates.extend([
+            os.path.expanduser("~/.local/bin/codebuddy"),
+            "/opt/homebrew/bin/codebuddy",
+            "/usr/local/bin/codebuddy",
+            "/usr/bin/codebuddy",
+        ])
+
+    for cand in candidates:
+        if _is_executable_file(cand):
+            return cand
+
+    return raw or ("codebuddy.cmd" if os.name == "nt" else "codebuddy")
+
+
 def resolve_agy_bin(explicit=""):
-    """Locate the Antigravity CLI (`agy`) binary across macOS, Linux, and Windows."""
+    """Locate the active ACP CLI binary (Antigravity ``agy`` or CodeBuddy / WorkBuddy)."""
+    if explicit:
+        if is_codebuddy_bin_path(explicit):
+            return resolve_codebuddy_bin(explicit=explicit)
+    elif resolve_backend() == "codebuddy":
+        return resolve_codebuddy_bin()
+
     raw = (explicit or _live_env().get("AGY_BIN", "")).strip()
     env_path = build_subprocess_env().get("PATH", "")
 
@@ -1212,12 +1365,17 @@ def agy_home_args():
 
 def resolve_python_bin(project_dir=_SCRIPT_DIR):
     """Prefer the project's local .venv interpreter if available; else sys.executable."""
-    if os.name == "nt":
-        venv_py = os.path.join(project_dir, ".venv", "Scripts", "python.exe")
-    else:
-        venv_py = os.path.join(project_dir, ".venv", "bin", "python3")
-    if _is_executable_file(venv_py):
-        return venv_py
+    cands = (
+        (
+            os.path.join(project_dir, ".venv", "Scripts", "python.exe"),
+            os.path.join(project_dir, ".venv", "bin", "python.exe"),
+        )
+        if os.name == "nt"
+        else (os.path.join(project_dir, ".venv", "bin", "python3"),)
+    )
+    for venv_py in cands:
+        if _is_executable_file(venv_py):
+            return venv_py
     return sys.executable or ("python" if os.name == "nt" else "python3")
 
 

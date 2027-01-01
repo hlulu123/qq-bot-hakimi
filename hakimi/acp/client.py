@@ -77,7 +77,7 @@ class PromptTurnResult(tuple):
 
 
 class ACPClient:
-    """Async JSON-RPC 2.0 client talking to a single ``agy acp`` subprocess over NDJSON stdio."""
+    """Async JSON-RPC 2.0 client talking to an ACP subprocess (``agy acp`` or ``codebuddy --acp``) over NDJSON stdio."""
 
     def __init__(
         self,
@@ -96,9 +96,21 @@ class ACPClient:
         on_privileged_taint: Optional[Callable[[str, str], None]] = None,
         slot_id: str = "",
         default_mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        backend: str = "",
+        no_session_persistence: bool = False,
+        allow_web_search_tools: bool = False,
     ) -> None:
         self.cwd = os.path.abspath(os.path.expanduser(cwd))
         self.agy_bin = str(agy_bin or "").strip() or _env.resolve_agy_bin()
+        eff_backend = str(backend or "").strip().lower()
+        if eff_backend in ("codebuddy", "workbuddy", "cb", "wb"):
+            self.backend = "codebuddy"
+        elif eff_backend in ("agy", "antigravity", "gemini"):
+            self.backend = "agy"
+        else:
+            self.backend = _env.resolve_backend(bin_path=self.agy_bin)
+        self.no_session_persistence = bool(no_session_persistence)
+        self.allow_web_search_tools = bool(allow_web_search_tools)
         self.agent = str(agent or "").strip()
         self.gemini_dir = str(gemini_dir or "").strip()
         self.admin_gemini_dir = str(admin_gemini_dir or "").strip()
@@ -214,26 +226,58 @@ class ACPClient:
 
     async def start(self, *, init_timeout: float = 30.0) -> Dict[str, Any]:
         os.makedirs(self.cwd, exist_ok=True)
-        cmd: List[str] = [self.agy_bin, "acp"]
-        if self.gemini_dir:
-            cmd.extend(["--gemini-dir", self.gemini_dir])
-        if self.agent:
-            cmd.extend(["--agent", self.agent])
-        if self.extra_args:
-            cmd.extend(self.extra_args)
+        if self.backend == "codebuddy":
+            cmd: List[str] = [self.agy_bin, "--acp"]
+            is_worker = self.no_session_persistence or self.agent in (
+                _sandbox.WORKER_AGENT_NAME,
+                "hajimi-memory",
+            )
+            if is_worker:
+                cmd.extend([
+                    "--tools", "",
+                    "--permission-mode", "dontAsk",
+                    "--no-session-persistence",
+                    "--system-prompt", _sandbox.WORKER_SYSTEM_PROMPT.strip(),
+                ])
+            elif not self.privileged:
+                chat_tools = "WebSearch" if self.allow_web_search_tools else ""
+                cmd.extend(["--tools", chat_tools, "--permission-mode", "dontAsk"])
+                cb_md = os.path.join(self.cwd, "CODEBUDDY.md")
+                if os.path.isfile(cb_md):
+                    cmd.extend(["--system-prompt-file", cb_md])
+            else:
+                if self.allow_local_tools_caps:
+                    cmd.extend(["--permission-mode", "default"])
+                else:
+                    adm_tools = "WebSearch" if self.allow_web_search_tools else ""
+                    cmd.extend(["--tools", adm_tools, "--permission-mode", "dontAsk"])
+            if self.extra_args:
+                cmd.extend(self.extra_args)
+        else:
+            cmd = [self.agy_bin, "acp"]
+            if self.gemini_dir:
+                cmd.extend(["--gemini-dir", self.gemini_dir])
+            if self.agent:
+                cmd.extend(["--agent", self.agent])
+            if self.extra_args:
+                cmd.extend(self.extra_args)
         cmd = _proc.wrap_windows_batch_cmd(cmd)
 
         if self.env_override is not None:
             sub_env = dict(self.env_override)
         elif self.privileged:
             sub_env = _env.build_privileged_acp_env(keep_home=True)
+            if self.backend == "codebuddy":
+                _env.inject_codebuddy_env(sub_env)
         else:
-            keep_home = not _env.env_bool("SANDBOX_ISOLATE_HOME", False)
+            keep_home = (self.backend == "codebuddy") or (not _env.env_bool("SANDBOX_ISOLATE_HOME", False))
             sub_env = _env.build_scrubbed_env(keep_home=keep_home)
+            if self.backend == "codebuddy":
+                _env.inject_codebuddy_env(sub_env)
         sub_env.pop("BOT_AGY_HOME", None)
         sub_env.pop("BOT_AGY_ADMIN_HOME", None)
 
-        if not self.privileged:
+        if not self.privileged and self.backend != "codebuddy":
             cmd = _sandbox.build_acp_sandbox_cmd(
                 cmd,
                 cwd=self.cwd,
@@ -671,17 +715,30 @@ class ACPClient:
     ) -> None:
         """Strictly set ``model`` BEFORE ``thought_level`` (ACP protocol invariant)."""
         if model:
-            await self.rpc(
+            res_m = await self.rpc(
                 "session/set_config_option",
                 {"sessionId": sid, "configId": "model", "value": str(model).strip()},
                 timeout=timeout,
             )
+            if self.backend == "codebuddy" and isinstance(res_m, dict) and "error" in res_m:
+                # Some CodeBuddy accounts/models may reject unknown model IDs; keep session default.
+                pass
         if thought_level:
-            await self.rpc(
+            tl = str(thought_level).strip()
+            res_t = await self.rpc(
                 "session/set_config_option",
-                {"sessionId": sid, "configId": "thought_level", "value": str(thought_level).strip()},
+                {"sessionId": sid, "configId": "thought_level", "value": tl},
                 timeout=timeout,
             )
+            if self.backend == "codebuddy" and isinstance(res_t, dict) and "error" in res_t and tl != "enabled":
+                try:
+                    await self.rpc(
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "thought_level", "value": "enabled"},
+                        timeout=timeout,
+                    )
+                except Exception:
+                    pass
 
     async def cancel_session(self, sid: str) -> None:
         if sid and self.is_alive:
@@ -700,10 +757,22 @@ class ACPClient:
             return False
         try:
             res = await self.rpc("session/close", {"sessionId": sid}, timeout=timeout)
-            ok = "error" not in res
+            err_obj = res.get("error") if isinstance(res, dict) else None
+            if err_obj is None:
+                ok = True
+            elif (
+                self.backend == "codebuddy"
+                and isinstance(err_obj, dict)
+                and int(err_obj.get("code") or 0) == -32601
+            ):
+                # CodeBuddy ACP does not implement session/close (-32601 Method not found);
+                # treat as graceful no-op so warm worker slots remain healthy.
+                ok = True
+            else:
+                ok = False
         except Exception:
             ok = False
-        if ok and gc_artifacts and self.gemini_dir and sid in self._owned_sids:
+        if ok and gc_artifacts and self.backend != "codebuddy" and self.gemini_dir and sid in self._owned_sids:
             self._owned_sids.discard(sid)
             await asyncio.to_thread(_sandbox.cleanup_session_artifacts, self.gemini_dir, sid, {sid})
         return ok

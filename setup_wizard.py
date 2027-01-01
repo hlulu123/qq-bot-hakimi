@@ -239,6 +239,8 @@ _STANDARD_ENV_KEYS = {
     "REPEAT_BLOCK_WORDS",
     "BOT_CALL_NAMES",
     "BOT_SOFT_CALL_CUES",
+    "BOT_BACKEND",
+    "CODEBUDDY_BIN",
     "AGY_BIN",
     "BOT_AGY_HOME",
     "BOT_AGY_ADMIN_HOME",
@@ -471,13 +473,15 @@ def _detect_agy_binary(explicit="", env_agy=""):
 
 def _probe_agy_version(agy_path):
     try:
+        from hakimi.infra import proc as _hproc
+
         res = subprocess.run(
-            [agy_path, "--version"],
+            _hproc.wrap_windows_batch_cmd([agy_path, "--version"]),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5.0,
+            timeout=8.0,
             env=bot_env.build_subprocess_env(),
             creationflags=bot_env.subprocess_creationflags(detached=False),
         )
@@ -535,6 +539,14 @@ def render_bot_env(
     extractor_cwd = os.path.join(project_dir, "data", "memory_extractor_cwd")
 
     upstream_err = _get("UPSTREAM_ERROR_REPLY", DEFAULT_UPSTREAM_ERROR_REPLY)
+
+    is_cb = bot_env.is_codebuddy_backend(explicit_bin=agy_bin, env=prev)
+    default_backend = "codebuddy" if is_cb else "agy"
+    default_chat_model = "hy4flash-free" if is_cb else ""
+    default_mem_model = "hy4flash-free" if is_cb else "gemini-4-neon"
+    default_thought = "enabled" if is_cb else "medium"
+    default_task_thought = "high" if is_cb else "xhigh"
+    default_sessions_per_proc = "1" if is_cb else "5"
 
     lines = [
         "# =============================================================================",
@@ -611,28 +623,32 @@ def render_bot_env(
         f"BOT_CALL_NAMES={_format_env_value(call_names_csv)}",
         f"BOT_SOFT_CALL_CUES={_format_env_value(_get('BOT_SOFT_CALL_CUES', DEFAULT_SOFT_CALL_CUES))}",
         "",
-        "# ---- Antigravity CLI、路径、超时与进程池 ----",
+        "# ---- AI 后端（Antigravity 或 WorkBuddy / CodeBuddy Code）、路径、超时与进程池 ----",
+        "# ACP 后端选择：agy（默认，Antigravity CLI）或 codebuddy（WorkBuddy / CodeBuddy Code）（需重启）",
+        f"BOT_BACKEND={_format_env_value(_get('BOT_BACKEND', default_backend))}",
+        "# CodeBuddy / WorkBuddy CLI 路径（BOT_BACKEND=codebuddy 时优先使用；需重启）",
+        f"CODEBUDDY_BIN={_format_env_value(_get('CODEBUDDY_BIN', agy_bin if is_cb else ''))}",
         "# 本地 agy 路径与工作目录（需重启）",
         f"AGY_BIN={_format_env_value(agy_bin)}",
         f"AGY_WORK_DIR={_format_env_value(work_dir)}",
-        "# 独立 agy 数据目录（留空则共用 ~/.gemini；需重启）",
+        "# 独立 agy 数据目录（仅 BOT_BACKEND=agy 生效；留空则共用 ~/.gemini；需重启）",
         f"BOT_AGY_HOME={_format_env_value(_get('BOT_AGY_HOME', ''))}",
-        "# 可选：管理员私聊专用 agy 数据目录（留空则沿用 BOT_AGY_HOME；需重启）",
+        "# 可选：管理员私聊专用 agy 数据目录（仅 BOT_BACKEND=agy 生效；需重启）",
         f"BOT_AGY_ADMIN_HOME={_format_env_value(_get('BOT_AGY_ADMIN_HOME', ''))}",
         "# 启用内置 MCP 工具按需拉取（需重启）与沙箱子进程 HOME 隔离（需重启）",
         f"BOT_MCP_PULL_ENABLED={_format_env_value(_get('BOT_MCP_PULL_ENABLED', '1'))}",
         f"SANDBOX_ISOLATE_HOME={_format_env_value(_get('SANDBOX_ISOLATE_HOME', '0'))}",
-        "# ACP 进程池规模（需重启）",
-        f"ACP_SESSIONS_PER_PROC={_format_env_value(_get('ACP_SESSIONS_PER_PROC', '5'))}",
+        "# ACP 进程池规模（codebuddy 模式固定每进程 1 会话；需重启）",
+        f"ACP_SESSIONS_PER_PROC={_format_env_value(_get('ACP_SESSIONS_PER_PROC', default_sessions_per_proc))}",
         f"WORKER_ACP_POOL_SIZE={_format_env_value(_get('WORKER_ACP_POOL_SIZE', '1'))}",
         "# 回合超时与 Token 统计保留天数",
         f"GROUP_TURN_TIMEOUT_SECS={_format_env_value(_get('GROUP_TURN_TIMEOUT_SECS', '120'))}",
         f"ADMIN_DM_TIMEOUT_SECS={_format_env_value(_get('ADMIN_DM_TIMEOUT_SECS', '360'))}",
         f"TOKEN_USAGE_RETENTION_DAYS={_format_env_value(_get('TOKEN_USAGE_RETENTION_DAYS', '90'))}",
-        "# 聊天模型与思考强度（热加载）",
-        f"AGY_CHAT_MODEL={_format_env_value(_get('AGY_CHAT_MODEL', ''))}",
-        f"AGY_THOUGHT_LEVEL={_format_env_value(_get('AGY_THOUGHT_LEVEL', 'medium'))}",
-        f"AGY_TASK_THOUGHT_LEVEL={_format_env_value(_get('AGY_TASK_THOUGHT_LEVEL', 'xhigh'))}",
+        "# 聊天模型与思考强度（热加载；codebuddy 模式推荐 hy4flash-free / hy4std / minimax-m4 等）",
+        f"AGY_CHAT_MODEL={_format_env_value(_get('AGY_CHAT_MODEL', default_chat_model))}",
+        f"AGY_THOUGHT_LEVEL={_format_env_value(_get('AGY_THOUGHT_LEVEL', default_thought))}",
+        f"AGY_TASK_THOUGHT_LEVEL={_format_env_value(_get('AGY_TASK_THOUGHT_LEVEL', default_task_thought))}",
         f"ADMIN_DM_TURBO={_format_env_value(_get('ADMIN_DM_TURBO', '1'))}",
         "",
         "# ---- 提示词、未读窗口与换会话流程 ----",
@@ -658,7 +674,7 @@ def render_bot_env(
         f"MEMORY_DB_PATH={_format_env_value(memory_db_path)}",
         f"USER_MEMORY_DIR={_format_env_value(memory_dir)}",
         f"MEMORY_EXTRACTOR_CWD={_format_env_value(extractor_cwd)}",
-        f"MEMORY_MODEL={_format_env_value(_get('MEMORY_MODEL', 'gemini-4-neon'))}",
+        f"MEMORY_MODEL={_format_env_value(_get('MEMORY_MODEL', default_mem_model))}",
         f"MEMORY_EFFORT={_format_env_value(_get('MEMORY_EFFORT', 'low'))}",
         f"MEMORY_AGY_TRANSPORT={_format_env_value(_get('MEMORY_AGY_TRANSPORT', 'acp'))}",
         f"MEMORY_MAX_CONCURRENT_JOBS={_format_env_value(_get('MEMORY_MAX_CONCURRENT_JOBS', '2'))}",

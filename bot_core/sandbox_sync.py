@@ -390,22 +390,38 @@ def sync_chat_sandbox(
 
         os.makedirs(sdir, exist_ok=True)
         dst_gemini = os.path.join(sdir, "GEMINI.md")
+        dst_codebuddy = os.path.join(sdir, "CODEBUDDY.md")
         dst_agent = os.path.join(sdir, ".agents", "agents", "hajimi-chat.md")
         os.makedirs(os.path.dirname(dst_agent), exist_ok=True)
 
-        gem_changed = _write_if_changed(dst_gemini, compiled_text.encode("utf-8"))
+        compiled_bytes = compiled_text.encode("utf-8")
+        gem_changed = _write_if_changed(dst_gemini, compiled_bytes)
+        cb_changed = _write_if_changed(dst_codebuddy, compiled_bytes)
         agent_changed = _write_if_changed(dst_agent, lean_agent_text.encode("utf-8"))
+
+        # Keep workspace/CODEBUDDY.md in sync with workspace/GEMINI.md for Admin DM sessions.
+        ws_dir = os.path.dirname(src)
+        ws_cb_changed = False
+        dst_ws_codebuddy = os.path.join(ws_dir, "CODEBUDDY.md")
+        if ws_dir and os.path.isdir(ws_dir):
+            try:
+                ws_cb_changed = _write_if_changed(dst_ws_codebuddy, src_text.encode("utf-8"))
+            except OSError:
+                ws_cb_changed = False
 
         return {
             "ok": True,
             "missing_source": False,
-            "changed": bool(gem_changed or agent_changed),
+            "changed": bool(gem_changed or cb_changed or agent_changed or ws_cb_changed),
             "gemini_changed": gem_changed,
+            "codebuddy_changed": cb_changed,
+            "workspace_codebuddy_changed": ws_cb_changed,
             "lean_agent_changed": agent_changed,
             "prompt_mode": eff_mode,
             "core_engine": eff_engine,
             "workspace_text": src_text,
             "compiled_text": compiled_text,
             "dst_gemini": dst_gemini,
+            "dst_codebuddy": dst_codebuddy,
             "dst_agent": dst_agent,
         }

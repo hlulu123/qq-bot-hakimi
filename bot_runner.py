@@ -2056,6 +2056,9 @@ def cmd_pin_agy(project_dir, home_override=None, agy_bin_override=None):
     """
     p = _paths(project_dir)
     env_cfg = parse_bot_env(p["env"])
+    if agy_bin_override is None and home_override is None and bot_env.is_codebuddy_backend(env=env_cfg):
+        print("当前使用 WorkBuddy / CodeBuddy 后端（codebuddy --acp），由 npm 管理版本，无需执行 pin-agy。")
+        return 0
     env = _build_project_env(p["root"], env_dict=env_cfg)
 
     raw_home = (
@@ -2231,9 +2234,18 @@ def cmd_doctor(project_dir):
         _line("WARN", "2. 可选依赖 Pillow", "未安装（不影响核心聊天，但无法识别 GIF 动图表情包）")
         next_steps.append(f"如需识别 GIF 动图表情包，可安装 Pillow：\"{py_bin}\" -m pip install \"Pillow>=10.4,<12\"")
 
-    # 3. agy CLI
-    explicit_agy = env_cfg.get("AGY_BIN", "").strip()
-    agy_bin = bot_env.resolve_agy_bin(explicit=explicit_agy)
+    # 3. ACP CLI (WorkBuddy/CodeBuddy or Antigravity agy)
+    is_cb = bot_env.is_codebuddy_backend(env=env_cfg)
+    explicit_cli = (
+        env_cfg.get("CODEBUDDY_BIN", "").strip()
+        or env_cfg.get("WORKBUDDY_BIN", "").strip()
+        or env_cfg.get("AGY_BIN", "").strip()
+    ) if is_cb else env_cfg.get("AGY_BIN", "").strip()
+    agy_bin = (
+        bot_env.resolve_codebuddy_bin(explicit=explicit_cli)
+        if is_cb
+        else bot_env.resolve_agy_bin(explicit=explicit_cli)
+    )
     agy_found = _is_executable(agy_bin)
     if not agy_found:
         which_agy = shutil.which(agy_bin, path=env.get("PATH", ""))
@@ -2241,19 +2253,24 @@ def cmd_doctor(project_dir):
             agy_bin = which_agy
             agy_found = True
     bot_home_valid, _ = bot_env.validate_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"])
+    cli_label = "3. WorkBuddy / CodeBuddy CLI (codebuddy)" if is_cb else "3. Antigravity CLI (agy)"
     if agy_found:
-        ver_ok, ver_str = _probe_version([agy_bin, "--version"], env=env, timeout=5.0)
+        from hakimi.infra import proc as _hproc
+        ver_ok, ver_str = _probe_version(_hproc.wrap_windows_batch_cmd([agy_bin, "--version"]), env=env, timeout=8.0)
         ver_note = ver_str if ver_ok and ver_str else "已找到可执行文件"
         pin_note = (
             "（已固定版本）"
-            if (explicit_agy and bot_home_valid and _is_pinned_agy_bin(agy_bin, bot_home_valid))
+            if ((not is_cb) and explicit_cli and bot_home_valid and _is_pinned_agy_bin(agy_bin, bot_home_valid))
             else ""
         )
-        _line("OK", "3. Antigravity CLI (agy)", f"{agy_bin} ({ver_note}){pin_note}")
+        _line("OK", cli_label, f"{agy_bin} ({ver_note}){pin_note}")
     else:
         core_ok = False
-        _line("FAIL", "3. Antigravity CLI (agy)", f"未找到可执行文件（当前解析：{agy_bin}）")
-        next_steps.append("请先安装 Antigravity CLI (agy) 并完成登录，然后检查 bot.env 中的 AGY_BIN。")
+        _line("FAIL", cli_label, f"未找到可执行文件（当前解析：{agy_bin}）")
+        if is_cb:
+            next_steps.append("请先安装 CodeBuddy Code CLI（npm i -g @tencent-ai/codebuddy-code）并运行 codebuddy 完成登录，然后检查 bot.env 中的 CODEBUDDY_BIN。")
+        else:
+            next_steps.append("请先安装 Antigravity CLI (agy) 并完成登录，然后检查 bot.env 中的 AGY_BIN。")
 
     # 4. Core engine (pure-native)
     _line("OK", "4. 核心引擎 (CORE_ENGINE)", "原生 Python 引擎模式 (native)")
@@ -2301,19 +2318,36 @@ def cmd_doctor(project_dir):
         extra_files = []
         try:
             extra_files = [
-                name for name in os.listdir(p["sandbox_dir"]) if name != "GEMINI.md" and not name.startswith(".")
+                name
+                for name in os.listdir(p["sandbox_dir"])
+                if name not in ("GEMINI.md", "CODEBUDDY.md") and not name.startswith(".")
             ]
         except OSError:
             pass
-        if synced and agent_synced and not extra_files:
-            _line("OK", "6. 人设与沙箱同步", "chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）已与人设原稿及当前插件配置同步，沙箱洁净")
+        cb_md = os.path.join(p["sandbox_dir"], "CODEBUDDY.md")
+        cb_synced = True
+        if is_cb:
+            try:
+                with open(cb_md, "rb") as fcb:
+                    cb_synced = want_bytes == fcb.read()
+            except OSError:
+                cb_synced = False
+        if synced and cb_synced and agent_synced and not extra_files:
+            sync_ok_msg = (
+                "chat-sandbox/CODEBUDDY.md、GEMINI.md 与精简 Agent（hajimi-chat.md）已与人设原稿及当前插件配置同步，沙箱洁净"
+                if is_cb
+                else "chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）已与人设原稿及当前插件配置同步，沙箱洁净"
+            )
+            _line("OK", "6. 人设与沙箱同步", sync_ok_msg)
         else:
             msgs = []
             if not synced:
                 msgs.append("GEMINI.md 内容不一致")
+            if not cb_synced:
+                msgs.append("CODEBUDDY.md 未同步")
             if not agent_synced:
                 msgs.append("hajimi-chat.md 未同步")
-            if not synced or not agent_synced:
+            if not synced or not cb_synced or not agent_synced:
                 next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
             if extra_files:
                 msgs.append(f"沙箱存在多余文件：{', '.join(extra_files[:5])}")
@@ -2364,13 +2398,16 @@ def cmd_doctor(project_dir):
     bot_running = bool(hc_st.get("running"))
     _line("OK" if (hc_st.get("running") and hw_st.get("running")) else "INFO", "8. 机器人服务状态", run_summary)
 
-    # 9. Bot-only agy root
-    home_tag, home_detail, home_step = _check_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"])
-    _line(home_tag, "9. 机器人专用 agy 目录", home_detail)
-    if home_tag == "FAIL":
-        core_ok = False
-    if home_step:
-        next_steps.append(home_step)
+    # 9. Bot-only agy root (only applicable to Antigravity backend)
+    if is_cb:
+        _line("OK", "9. ACP 后端模式", "WorkBuddy / CodeBuddy Code (codebuddy --acp)，无需 BOT_AGY_HOME 隔离目录")
+    else:
+        home_tag, home_detail, home_step = _check_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"])
+        _line(home_tag, "9. 机器人专用 agy 目录", home_detail)
+        if home_tag == "FAIL":
+            core_ok = False
+        if home_step:
+            next_steps.append(home_step)
 
     if core_ok and not bot_running:
         next_steps.append("启动机器人：python bot_runner.py start-bg（后台）或 python bot_runner.py start（前台）")

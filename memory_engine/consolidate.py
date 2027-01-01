@@ -62,9 +62,13 @@ from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer
 # Configuration & Concurrency State
 # ---------------------------------------------------------------------------
 
+def _default_memory_model_for_backend(bin_path: str = "") -> str:
+    return "hy4flash-free" if bot_env.is_codebuddy_backend(explicit_bin=bin_path) else "gemini-4-neon"
+
+
 _DEFAULT_AGY_BIN = bot_env.resolve_agy_bin()
 _DEFAULT_EXTRACTOR_CWD = db.default_extractor_cwd()
-_DEFAULT_MEMORY_MODEL = db.get_env_str("MEMORY_MODEL", "gemini-4-neon")
+_DEFAULT_MEMORY_MODEL = db.get_env_str("MEMORY_MODEL", _default_memory_model_for_backend(_DEFAULT_AGY_BIN))
 _DEFAULT_MEMORY_EFFORT = db.get_env_str("MEMORY_EFFORT", "low")
 
 _DEFAULT_MAX_CONCURRENT_JOBS = max(1, db.get_env_int("MEMORY_MAX_CONCURRENT_JOBS", 2))
@@ -344,7 +348,8 @@ def _resolve_runtime_model(model: str | None = None) -> str:
         return str(model).strip()
     if MEMORY_MODEL != _DEFAULT_MEMORY_MODEL and str(MEMORY_MODEL).strip():
         return str(MEMORY_MODEL).strip()
-    return db.get_env_str("MEMORY_MODEL", "gemini-4-neon") or "gemini-4-neon"
+    fallback = _default_memory_model_for_backend(_resolve_runtime_agy_bin())
+    return db.get_env_str("MEMORY_MODEL", fallback) or fallback
 
 
 def _resolve_runtime_effort(effort: str | None = None) -> str:
@@ -933,36 +938,63 @@ def call_agy_json(
             sf.write(schema_str)
             schema_path = sf.name
 
-        cmd = [
-            resolved_bin,
-            "--model",
-            resolved_model,
-            "--effort",
-            resolved_effort,
-            "--sandbox",
-            "--disable-slash-commands",
-            "--print-timeout",
-            print_timeout,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--json-schema",
-            schema_path,
-        ]
-        stdin_payload = (
-            json.dumps(
-                {"event": "user", "message": {"content": str(prompt)}},
-                ensure_ascii=False,
+        is_cb_print = bot_env.is_codebuddy_backend(explicit_bin=resolved_bin)
+        if is_cb_print:
+            from hakimi.infra import env as _henv
+            from hakimi.infra import proc as _hproc
+
+            cmd = _hproc.wrap_windows_batch_cmd([
+                resolved_bin,
+                "-p",
+                "--model",
+                resolved_model,
+                "--effort",
+                resolved_effort,
+                "--tools",
+                "",
+                "--permission-mode",
+                "dontAsk",
+                "--no-session-persistence",
+                "--output-format",
+                "stream-json",
+                "--json-schema",
+                schema_str,
+            ])
+            stdin_payload = str(prompt)
+            sub_env = bot_env.build_sandbox_subprocess_env()
+            _henv.inject_codebuddy_env(sub_env)
+        else:
+            cmd = [
+                resolved_bin,
+                "--model",
+                resolved_model,
+                "--effort",
+                resolved_effort,
+                "--sandbox",
+                "--disable-slash-commands",
+                "--print-timeout",
+                print_timeout,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--json-schema",
+                schema_path,
+            ]
+            stdin_payload = (
+                json.dumps(
+                    {"event": "user", "message": {"content": str(prompt)}},
+                    ensure_ascii=False,
+                )
+                + "\n"
             )
-            + "\n"
-        )
+            sub_env = bot_env.build_sandbox_subprocess_env()
         cflags = bot_env.subprocess_creationflags()
         if os.name == "nt":
             cflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         popen_kwargs: dict[str, Any] = {
             "cwd": cwd,
-            "env": bot_env.build_sandbox_subprocess_env(),
+            "env": sub_env,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,

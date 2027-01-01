@@ -1026,6 +1026,8 @@ class HakimiCoreDaemon:
         self._slot_id_to_token: Dict[str, str] = {}
         self._active_mcp_turns: Dict[str, Dict[str, Any]] = {}
         self._slot_seq = 0
+        is_cb_backend = _env.is_codebuddy_backend(bin_path=self.agy_bin, env=env)
+        default_sessions_per_proc = "1" if is_cb_backend else "5"
         self.acp_pool = _acp_pool.ACPSessionPool(
             chat_cwd=self.chat_cwd,
             admin_cwd=self.admin_cwd,
@@ -1034,7 +1036,7 @@ class HakimiCoreDaemon:
             gemini_dir="",
             chat_gemini_dir=self.chat_gemini_dir,
             admin_gemini_dir=self.admin_gemini_dir,
-            max_sessions_per_proc=int(env.get("ACP_SESSIONS_PER_PROC", "5") or 5),
+            max_sessions_per_proc=int(env.get("ACP_SESSIONS_PER_PROC", default_sessions_per_proc) or default_sessions_per_proc),
             runtime_db_path=self.runtime_db_path,
             on_admin_permission=self._handle_admin_permission,
             on_privileged_taint=self._on_privileged_taint,
@@ -3380,7 +3382,13 @@ class HakimiCoreDaemon:
         )
 
         sess_row = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
-        model = str(sess_row.get("model") or env.get("AGY_CHAT_MODEL") or "").strip()
+        model = str(
+            sess_row.get("model")
+            or env.get("CODEBUDDY_CHAT_MODEL")
+            or env.get("AGY_CHAT_MODEL")
+            or _env.default_chat_model(env=env)
+            or ""
+        ).strip()
         thought_level = str(
             sess_row.get("thought_level")
             or (env.get("AGY_TASK_THOUGHT_LEVEL") if is_admin_dm else env.get("AGY_THOUGHT_LEVEL"))

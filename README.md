@@ -1,10 +1,10 @@
 # QQ 机器人「哈基米」（纯原生 Python 异步引擎 · NapCat + Antigravity ACP）
 
-> 基于 **NapCatQQ（OneBot v11）+ 纯原生 Python 3.9+ 异步三进程架构（Architecture B）+ Antigravity CLI（ACP）** 的高拟真 QQ 群聊与个人助手机器人。彻底移除旧版 Go `cc-connect` 与双层代理依赖，零第三方运行依赖；内置 **Memory Engine V3（SQLite Schema v5 账本/防反馈防火墙/Wiki 知识页/4 通道混合召回/夜间 Sleep/DLQ）**、**Prompt V4 省流与结构化出站协议**、**19 项模块化插件热重载**、**22 项细粒度 QQ 动作权限**、**本地表情包库**、**双层沙箱与权限隔离**及**本地可视化 Web 控制台**，全面支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11**。
+> 基于 **NapCatQQ（OneBot v11）+ 纯原生 Python 3.9+ 异步三进程架构（Architecture B）+ Antigravity CLI（ACP）** 的高拟真 QQ 群聊与个人助手机器人（同时支持可选的 **WorkBuddy / CodeBuddy Code CLI `codebuddy --acp`** 后端，设置 `BOT_BACKEND=codebuddy` 即可切换，详见 [WorkBuddy / CodeBuddy 适配说明](./docs/CODEBUDDY_ADAPTATION.md)）。彻底移除旧版 Go `cc-connect` 与双层代理依赖，零第三方运行依赖；内置 **Memory Engine V3（SQLite Schema v5 账本/防反馈防火墙/Wiki 知识页/4 通道混合召回/夜间 Sleep/DLQ）**、**Prompt V4 省流与结构化出站协议**、**19 项模块化插件热重载**、**22 项细粒度 QQ 动作权限**、**本地表情包库**、**双层沙箱与权限隔离**及**本地可视化 Web 控制台**，全面支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11**。
 
 ## 核心特性与 v2.3 升级亮点
 
-- **纯原生 Python 异步三进程引擎（零 Go / 零 `cc-connect` 依赖）**：由 `hakimi-supervisor` 统一守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820` 与实时告警 SSE）与 `hakimi-worker`（全局单例后台 LLM 执行器），单子进程崩溃自动指数退避重启（1s → 30s）互不影响；安装包体积大幅缩减，Windows 彻底告别 Go 二进制杀毒误报。
+- **纯原生 Python 异步三进程引擎（零 Go / 零 `cc-connect` 依赖）**：由 `hakimi-supervisor` 统一守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820` 与实时告警 SSE）与 `hakimi-worker`（全局单例后台 LLM 执行器），单子进程崩溃自动指数退避重启（1s → 30s）互不影响；安装包体积大幅缩减，Windows 彻底告别 Go 二进制杀毒误报。支持默认 **Antigravity CLI（`BOT_BACKEND=agy`）** 与可选 **WorkBuddy / CodeBuddy Code（`BOT_BACKEND=codebuddy`）** 双 ACP 后端。
 - **群状态与自我记忆（v2.3）**：后台整理记忆时顺便记下群约定、未完的事、成员近况，以及机器人自己的经历、喜好和答应过的事，聊到相关的人或话题时自动带上；在 Web 控制台可查看、修改和按批撤销。别人单方面说“你欠我、你答应过我”不会被当真。
 - **更准的记忆召回与聊天记录检索（v2.3）**：结合引用内容和近期对话找记忆，支持“上次”“第一次”“十二月”这类按时间问法，同一件事的前后经过会串在一起；聊天记录改用分词全文检索，可按发言人和时间翻页（装了 `jieba` 效果更好，没装自动退回逐字匹配）。
 - **叫名字按位置判断、识别其他机器人（v2.3）**：句子里只是提到名字不再算叫它；群里其他机器人会被单独标记，它们说的话不进记忆，也不会和它没完没了地互聊。
