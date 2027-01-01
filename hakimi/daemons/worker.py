@@ -1436,25 +1436,26 @@ class HakimiWorkerDaemon:
                 if os.path.isfile(self.mem_db_path):
                     _sql.wal_checkpoint_and_optimize(self.mem_db_path, mode="PASSIVE")
                 disk_env = _env.snapshot_env(os.path.join(self.project_dir, "bot.env"))
-                active_sids = [
-                    str(s.get("active_agy_sid") or "")
-                    for s in _sessions.list_sessions(limit=500, db_path=self.runtime_db_path)
-                    if s.get("active_agy_sid")
-                ]
-                # SYS-H4: clean orphan ACP artifacts across BOTH chat & admin gemini dirs
-                seen_homes = set()
-                for home_cand in (
-                    _env.resolve_chat_gemini_dir(env=disk_env),
-                    _env.resolve_admin_gemini_dir(env=disk_env),
-                    _env.resolve_bot_agy_home(env=disk_env),
-                ):
-                    if not home_cand:
-                        continue
-                    rp = os.path.realpath(home_cand)
-                    if rp in seen_homes:
-                        continue
-                    seen_homes.add(rp)
-                    _sandbox.cleanup_orphan_worker_artifacts(home_cand, active_sids, min_age_secs=7200)
+                if not _env.is_codebuddy_backend(env=disk_env):
+                    active_sids = [
+                        str(s.get("active_agy_sid") or "")
+                        for s in _sessions.list_sessions(limit=500, db_path=self.runtime_db_path)
+                        if s.get("active_agy_sid")
+                    ]
+                    # SYS-H4: clean orphan ACP artifacts across BOTH chat & admin gemini dirs
+                    seen_homes = set()
+                    for home_cand in (
+                        _env.resolve_chat_gemini_dir(env=disk_env),
+                        _env.resolve_admin_gemini_dir(env=disk_env),
+                        _env.resolve_bot_agy_home(env=disk_env),
+                    ):
+                        if not home_cand:
+                            continue
+                        rp = os.path.realpath(home_cand)
+                        if rp in seen_homes:
+                            continue
+                        seen_homes.add(rp)
+                        _sandbox.cleanup_orphan_worker_artifacts(home_cand, active_sids, min_age_secs=7200)
             except Exception as exc:
                 self._log(f"maintenance error: {_san.sanitize_error_text(exc)}")
 

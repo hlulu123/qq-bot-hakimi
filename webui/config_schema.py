@@ -41,10 +41,39 @@ class SensitiveMemoryError(StoreError):
         self.matches = matches
 
 
-_THOUGHT_OPTIONS = ["minimal", "low", "medium", "high", "xhigh"]
-_MEMORY_MODEL_OPTIONS = ["gemini-4-neon", "gemini-3-flash", "gemini-2.5-pro", "gemini-2.5-flash"]
-# Chat model families offered as quick picks (`agy models` lists each with -low/-medium/-high[/-xhigh]).
-_CHAT_MODEL_OPTIONS = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
+_THOUGHT_OPTIONS = ["minimal", "low", "medium", "high", "xhigh", "enabled"]
+_MEMORY_MODEL_OPTIONS = [
+    "gemini-4-neon",
+    "gemini-3-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "hy4flash-free",
+    "hy4flash",
+    "hy4.1-flash",
+    "hy4std",
+    "kimi-k3.2-flash",
+    "deepseek-v4.1-flash",
+    "minimax-m4",
+    "qwen4-max",
+    "glm-5.3-flash",
+    "kimi-k2.8-preview",
+]
+# Chat model families offered as quick picks (Antigravity & CodeBuddy / WorkBuddy).
+_CHAT_MODEL_OPTIONS = [
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "hy4flash-free",
+    "hy4flash",
+    "hy4.1-flash",
+    "hy4std",
+    "kimi-k3.2-flash",
+    "deepseek-v4.1-flash",
+    "minimax-m4",
+    "qwen4-max",
+    "glm-5.3-flash",
+    "kimi-k2.8-preview",
+]
 
 # Architecture/transport switches synced from disk & excluded from portable workbench presets.
 ARCH_SYNC_ENV_KEYS = (
@@ -79,6 +108,14 @@ PROCESS_ONLY_ENV_DOCS = {
     "BOT_AGY_ADMIN_HOME": {
         "default": "",
         "desc": "可选：管理员私聊专用的独立 agy 数据目录，与群聊 BOT_AGY_HOME 进一步隔离；留空则沿用 BOT_AGY_HOME。",
+    },
+    "BOT_BACKEND": {
+        "default": "agy",
+        "desc": "ACP 后端模式：agy（默认，Antigravity CLI）、codebuddy（WorkBuddy / CodeBuddy Code CLI）或 auto（自动探测）。修改后需重启。",
+    },
+    "CODEBUDDY_BIN": {
+        "default": "",
+        "desc": "WorkBuddy / CodeBuddy Code CLI 可执行文件路径（仅 BOT_BACKEND=codebuddy 使用，如 codebuddy / codebuddy.cmd；留空自动探测 PATH）。修改后需重启。",
     },
 }
 
@@ -202,6 +239,10 @@ INTERNAL_RUNTIME_ENV_KEYS = frozenset({
     "WEBUI_REQUIRE_AUTH",
     "WEBUI_TRUST_PROXY",
     "BOT_AGY_ADMIN_HOME",
+    "BOT_BACKEND",
+    "CODEBUDDY_BIN",
+    "WORKBUDDY_BIN",
+    "CODEBUDDY_CHAT_MODEL",
     # Compat aliases & internal fine-tuning constants
     "ALLOWED_GROUP_IDS",
     "GROUP_WHITELIST",

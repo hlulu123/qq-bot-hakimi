@@ -4602,9 +4602,18 @@ def run_doctor_checks(force=False):
         _add("pillow", 2, "可选依赖 Pillow", "warn", "未安装（不影响文字聊天，但无法识别 GIF 动图表情包）")
         next_steps.append("如需识别 GIF 动图表情包，请安装 Pillow>=10.4,<12。")
 
-    # 3. agy CLI
-    explicit_agy = str(env_cfg.get("AGY_BIN") or "").strip()
-    agy_bin = bot_env.resolve_agy_bin(explicit=explicit_agy)
+    # 3. ACP CLI (WorkBuddy/CodeBuddy or Antigravity agy)
+    is_cb = bot_env.is_codebuddy_backend(env=env_cfg)
+    explicit_agy = (
+        str(env_cfg.get("CODEBUDDY_BIN") or env_cfg.get("WORKBUDDY_BIN") or env_cfg.get("AGY_BIN") or "").strip()
+        if is_cb
+        else str(env_cfg.get("AGY_BIN") or "").strip()
+    )
+    agy_bin = (
+        bot_env.resolve_codebuddy_bin(explicit=explicit_agy)
+        if is_cb
+        else bot_env.resolve_agy_bin(explicit=explicit_agy)
+    )
     agy_found = bool(agy_bin and os.path.isfile(agy_bin) and os.access(agy_bin, os.X_OK))
     if not agy_found:
         w = shutil.which(agy_bin, path=sub_env.get("PATH", ""))
@@ -4612,30 +4621,35 @@ def run_doctor_checks(force=False):
             agy_bin = w
             agy_found = True
     bot_home_valid, _ = bot_env.validate_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=PROJECT_DIR)
+    cli_title = "WorkBuddy / CodeBuddy CLI (codebuddy)" if is_cb else "Antigravity CLI (agy)"
     if agy_found:
         ver_note = "可执行"
         if bot_runner is not None and hasattr(bot_runner, "_probe_version"):
             try:
-                vok, vs = bot_runner._probe_version([agy_bin, "--version"], env=sub_env, timeout=4.0)
+                from hakimi.infra import proc as _hproc
+                vok, vs = bot_runner._probe_version(_hproc.wrap_windows_batch_cmd([agy_bin, "--version"]), env=sub_env, timeout=6.0)
                 if vok and vs:
                     ver_note = vs
             except Exception:
                 pass
-        pin_note = "（已固定版本）" if _is_agy_pinned(explicit_agy, bot_home_valid, resolved_agy=agy_bin) else ""
+        pin_note = "" if is_cb else ("（已固定版本）" if _is_agy_pinned(explicit_agy, bot_home_valid, resolved_agy=agy_bin) else "")
         _add(
             "agy",
             3,
-            "Antigravity CLI (agy)",
+            cli_title,
             "ok",
             f"{_friendly_path(agy_bin)} ({ver_note}){pin_note}",
             action_route="runtime",
             action_tab="agy_home",
-            action_label="锁版管理",
+            action_label="运行配置" if is_cb else "锁版管理",
         )
     else:
         core_ok = False
-        _add("agy", 3, "Antigravity CLI (agy)", "fail", f"未找到可执行文件（当前解析：{_friendly_path(agy_bin)}）")
-        next_steps.append("请先安装 Antigravity CLI (agy) 并登录，再检查 bot.env 中的 AGY_BIN。")
+        _add("agy", 3, cli_title, "fail", f"未找到可执行文件（当前解析：{_friendly_path(agy_bin)}）")
+        if is_cb:
+            next_steps.append("请先安装 CodeBuddy Code CLI（npm i -g @tencent-ai/codebuddy-code）并登录，再检查 bot.env 中的 CODEBUDDY_BIN。")
+        else:
+            next_steps.append("请先安装 Antigravity CLI (agy) 并登录，再检查 bot.env 中的 AGY_BIN。")
 
     # 4. Native runtime storage
     rt_db_path = _resolve_analytics_runtime_db_path(env_cfg)
@@ -4782,35 +4796,47 @@ def run_doctor_checks(force=False):
     if core_ok and not (core_up and worker_up):
         next_steps.append("可在「运行总览」点击「启动机器人」拉起 hakimi-core 与 hakimi-worker 服务。")
 
-    # 9. BOT_AGY_HOME
-    raw_home = str(env_cfg.get("BOT_AGY_HOME") or "").strip()
-    if bot_runner is not None and hasattr(bot_runner, "_check_bot_agy_home"):
-        try:
-            tag, detail, step = bot_runner._check_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
-            st_map = {"OK": "ok", "WARN": "warn", "FAIL": "fail", "INFO": "info"}
-            st_val = st_map.get(str(tag).upper(), "info")
-            if st_val == "fail":
-                core_ok = False
-            if step:
-                next_steps.append(step)
-            home_dir = os.path.expanduser("~")
-            friendly_detail = detail
-            if home_dir and home_dir != "~" and home_dir in friendly_detail:
-                friendly_detail = friendly_detail.replace(home_dir, "~")
-            _add(
-                "bot_agy_home",
-                9,
-                "机器人专用 agy 目录",
-                st_val,
-                friendly_detail,
-                action_route="runtime",
-                action_tab="agy_home",
-                action_label="管理目录",
-            )
-        except Exception:
-            _add("bot_agy_home", 9, "机器人专用 agy 目录", "info", "未启用（沿用默认 ~/.gemini）")
+    # 9. BOT_AGY_HOME (or WorkBuddy/CodeBuddy backend note)
+    if is_cb:
+        _add(
+            "bot_agy_home",
+            9,
+            "ACP 后端模式",
+            "ok",
+            "WorkBuddy / CodeBuddy Code (codebuddy --acp)，无需 BOT_AGY_HOME 隔离目录",
+            action_route="runtime",
+            action_tab="agy_home",
+            action_label="运行状态",
+        )
     else:
-        _add("bot_agy_home", 9, "机器人专用 agy 目录", "info", "未启用（沿用默认 ~/.gemini）")
+        raw_home = str(env_cfg.get("BOT_AGY_HOME") or "").strip()
+        if bot_runner is not None and hasattr(bot_runner, "_check_bot_agy_home"):
+            try:
+                tag, detail, step = bot_runner._check_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
+                st_map = {"OK": "ok", "WARN": "warn", "FAIL": "fail", "INFO": "info"}
+                st_val = st_map.get(str(tag).upper(), "info")
+                if st_val == "fail":
+                    core_ok = False
+                if step:
+                    next_steps.append(step)
+                home_dir = os.path.expanduser("~")
+                friendly_detail = detail
+                if home_dir and home_dir != "~" and home_dir in friendly_detail:
+                    friendly_detail = friendly_detail.replace(home_dir, "~")
+                _add(
+                    "bot_agy_home",
+                    9,
+                    "机器人专用 agy 目录",
+                    st_val,
+                    friendly_detail,
+                    action_route="runtime",
+                    action_tab="agy_home",
+                    action_label="管理目录",
+                )
+            except Exception:
+                _add("bot_agy_home", 9, "机器人专用 agy 目录", "info", "未启用（沿用默认 ~/.gemini）")
+        else:
+            _add("bot_agy_home", 9, "机器人专用 agy 目录", "info", "未启用（沿用默认 ~/.gemini）")
 
     result = {
         "ok": core_ok,

@@ -34,10 +34,46 @@ def isolated_popen_kwargs(*, detached: bool = False, extra_win_flags: int = 0) -
     return {"start_new_session": True}
 
 
+def _unwrap_windows_npm_cmd(cmd: Sequence[str]) -> Optional[List[str]]:
+    """If ``cmd[0]`` is a Windows npm ``.cmd`` shim (e.g. ``codebuddy.cmd``), resolve directly to
+    ``[node, <script>, *args]`` so ``cmd.exe`` never mangles empty args like ``--tools ""``."""
+    if os.name != "nt" or not cmd:
+        return None
+    exe = str(cmd[0] or "").strip()
+    if not exe.lower().endswith(".cmd") or not os.path.isfile(exe):
+        return None
+    try:
+        with open(exe, "r", encoding="utf-8", errors="ignore") as f:
+            body = f.read(4096)
+    except OSError:
+        return None
+    if "%dp0%" not in body.lower():
+        return None
+    import re
+    import shutil
+
+    m = re.search(r'"%dp0%\\([^"]+)"\s+%\*', body, re.IGNORECASE)
+    if not m:
+        return None
+    dp0 = os.path.dirname(os.path.abspath(exe))
+    rel_script = m.group(1).lstrip("\\/")
+    script_path = os.path.normpath(os.path.join(dp0, rel_script))
+    if not os.path.isfile(script_path):
+        return None
+    local_node = os.path.join(dp0, "node.exe")
+    node_bin = local_node if os.path.isfile(local_node) else (shutil.which("node") or "")
+    if not node_bin:
+        return None
+    return [node_bin, script_path, *[str(x) for x in cmd[1:]]]
+
+
 def wrap_windows_batch_cmd(cmd: Sequence[str]) -> List[str]:
-    """Wrap .cmd/.bat executables with ``COMSPEC /d /c`` on Windows (safe for asyncio exec)."""
+    """Wrap .cmd/.bat executables safely on Windows (unwrapping npm shims directly to ``node``)."""
     argv = [str(x) for x in cmd]
     if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
+        unwrapped = _unwrap_windows_npm_cmd(argv)
+        if unwrapped is not None:
+            return unwrapped
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
         return [comspec, "/d", "/c", *argv]
     return argv
@@ -498,15 +534,34 @@ def get_process_rss_mb(pid: int) -> float:
 
 
 def normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
-    """Normalize ACP / Gemini / OpenAI token usage payloads into canonical snake_case ints."""
+    """Normalize ACP / Gemini / CodeBuddy / OpenAI token usage payloads into canonical snake_case ints."""
     if not isinstance(raw, dict) or not raw:
         return None
 
+    # CodeBuddy ACP ``usage_update`` carries context ``used``/``size`` at top level
+    # and detailed token counts under ``_meta.usage``. Merge both cleanly.
+    merged: Dict[str, Any] = dict(raw)
+    meta = raw.get("_meta")
+    if isinstance(meta, dict):
+        meta_usage = meta.get("usage")
+        if isinstance(meta_usage, dict):
+            for mk, mv in meta_usage.items():
+                if mk not in merged or merged[mk] is None:
+                    merged[mk] = mv
+    prompt_det = merged.get("prompt_tokens_details")
+    if isinstance(prompt_det, dict):
+        if "cached_tokens" in prompt_det and "cached_tokens" not in merged:
+            merged["cached_tokens"] = prompt_det["cached_tokens"]
+    comp_det = merged.get("completion_tokens_details")
+    if isinstance(comp_det, dict):
+        if "reasoning_tokens" in comp_det and "reasoning_tokens" not in merged:
+            merged["reasoning_tokens"] = comp_det["reasoning_tokens"]
+
     def _pick(*keys: str) -> Tuple[int, bool]:
         for k in keys:
-            if k in raw and raw[k] is not None and not isinstance(raw[k], bool):
+            if k in merged and merged[k] is not None and not isinstance(merged[k], bool):
                 try:
-                    fval = float(raw[k])
+                    fval = float(merged[k])
                     if not math.isfinite(fval):
                         continue
                     n = int(fval)
@@ -516,10 +571,31 @@ def normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
         return 0, False
 
     inp, has_inp = _pick("inputTokens", "input_tokens", "promptTokenCount", "prompt_tokens")
-    cached_read, has_cr = _pick("cachedReadTokens", "cache_read_tokens", "cached_read_tokens", "cachedContentTokenCount")
-    cached_write, has_cw = _pick("cachedWriteTokens", "cache_write_tokens", "cached_write_tokens")
+    cached_read, has_cr = _pick(
+        "cachedReadTokens",
+        "cache_read_tokens",
+        "cached_read_tokens",
+        "cachedContentTokenCount",
+        "cache_read_input_tokens",
+        "prompt_cache_hit_tokens",
+        "cached_tokens",
+    )
+    cached_write, has_cw = _pick(
+        "cachedWriteTokens",
+        "cache_write_tokens",
+        "cached_write_tokens",
+        "cache_creation_input_tokens",
+        "prompt_cache_write_tokens",
+    )
     out, has_out = _pick("outputTokens", "output_tokens", "candidatesTokenCount", "completion_tokens")
-    thought, has_th = _pick("thoughtTokens", "thinking_tokens", "thought_tokens", "thoughtsTokenCount")
+    thought, has_th = _pick(
+        "thoughtTokens",
+        "thinking_tokens",
+        "thought_tokens",
+        "thoughtsTokenCount",
+        "completion_thinking_tokens",
+        "reasoning_tokens",
+    )
     total, has_tot = _pick("totalTokens", "total_tokens", "totalTokenCount")
     ctx_used, has_ctx_used = _pick("context_used", "contextUsed", "used")
     ctx_size, has_ctx_size = _pick("context_size", "contextSize", "size")

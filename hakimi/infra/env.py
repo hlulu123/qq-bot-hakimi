@@ -307,18 +307,161 @@ def resolve_runtime_db_path(project_dir: str = PROJECT_DIR, *, env: Optional[Map
 
 
 def resolve_python_bin(project_dir: str = PROJECT_DIR) -> str:
-    venv_py = (
-        os.path.join(project_dir, ".venv", "Scripts", "python.exe")
+    cands = (
+        (
+            os.path.join(project_dir, ".venv", "Scripts", "python.exe"),
+            os.path.join(project_dir, ".venv", "bin", "python.exe"),
+        )
         if os.name == "nt"
-        else os.path.join(project_dir, ".venv", "bin", "python3")
+        else (os.path.join(project_dir, ".venv", "bin", "python3"),)
     )
-    if os.path.isfile(venv_py) and os.access(venv_py, os.X_OK):
-        return venv_py
+    for venv_py in cands:
+        if os.path.isfile(venv_py) and os.access(venv_py, os.X_OK):
+            return venv_py
     return sys.executable or ("python" if os.name == "nt" else "python3")
+
+
+_CODEBUDDY_BIN_NAMES = ("codebuddy", "cbc", "codebuddy-code", "workbuddy")
+_CODEBUDDY_PASSTHROUGH_ENV_KEYS = frozenset({
+    "CODEBUDDY_API_KEY",
+    "CODEBUDDY_AUTH_TOKEN",
+    "CODEBUDDY_BASE_URL",
+    "CODEBUDDY_MODEL",
+    "CODEBUDDY_CONFIG_DIR",
+    "CODEBUDDY_INTERNET_ENVIRONMENT",
+    "WORKBUDDY_API_KEY",
+    "WORKBUDDY_BASE_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+})
+
+
+def is_codebuddy_bin_path(bin_path: str) -> bool:
+    """Return True if ``bin_path`` looks like a CodeBuddy / WorkBuddy CLI binary."""
+    base = os.path.basename(str(bin_path or "").strip()).lower()
+    if not base:
+        return False
+    stem = os.path.splitext(base)[0]
+    return stem in _CODEBUDDY_BIN_NAMES or "codebuddy" in stem or "workbuddy" in stem
+
+
+def is_agy_bin_path(bin_path: str) -> bool:
+    """Return True if ``bin_path`` looks like an Antigravity CLI binary."""
+    base = os.path.basename(str(bin_path or "").strip()).lower()
+    if not base:
+        return False
+    stem = os.path.splitext(base)[0]
+    return stem in ("agy", "agy-pinned", "antigravity") or "antigravity" in stem or stem.startswith("agy")
+
+
+def resolve_codebuddy_bin(*, env: Optional[Mapping[str, str]] = None) -> str:
+    """Locate the CodeBuddy / WorkBuddy Code CLI binary."""
+    src = snapshot_env() if env is None else env
+    for key in ("CODEBUDDY_BIN", "WORKBUDDY_BIN", "AGY_BIN"):
+        raw = str(src.get(key) or "").strip()
+        if not raw:
+            continue
+        if key == "AGY_BIN" and not is_codebuddy_bin_path(raw):
+            continue
+        expanded = os.path.expanduser(raw)
+        if os.path.isfile(expanded):
+            return os.path.abspath(expanded)
+        found = shutil.which(expanded)
+        if found:
+            return found
+        if key != "AGY_BIN":
+            return expanded
+    names = ("codebuddy.cmd", "codebuddy", "cbc.cmd", "cbc", "codebuddy-code.cmd", "codebuddy-code") if os.name == "nt" else ("codebuddy", "cbc", "codebuddy-code")
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        for cand in (
+            os.path.join(appdata, "npm", "codebuddy.cmd") if appdata else "",
+            os.path.join(local_app, "codebuddy", "codebuddy.exe") if local_app else "",
+        ):
+            if cand and os.path.isfile(cand):
+                return cand
+    return "codebuddy.cmd" if os.name == "nt" else "codebuddy"
+
+
+def resolve_backend(
+    *,
+    bin_path: str = "",
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Return active ACP backend: ``'agy'`` (default) or ``'codebuddy'``.
+
+    Priority:
+    1. Explicit ``bin_path`` when ``env`` is omitted (e.g. direct ``ACPClient(agy_bin=...)`` calls)
+    2. Explicit ``BOT_BACKEND`` env (``codebuddy`` / ``workbuddy`` / ``agy`` / ``antigravity`` / ``auto``)
+    3. Explicit ``bin_path`` hint (``codebuddy`` / ``cbc`` vs ``agy`` / fake test harness)
+    4. Explicit ``CODEBUDDY_BIN`` / ``WORKBUDDY_BIN`` or ``AGY_BIN`` in env
+    5. When ``BOT_BACKEND=auto``: auto-detect installed CLI (prefers ``agy``, falls back to ``codebuddy``)
+    6. Default: ``'agy'`` (preserves upstream Antigravity behavior)
+    """
+    if bin_path and env is None:
+        if is_codebuddy_bin_path(bin_path):
+            return "codebuddy"
+        if is_agy_bin_path(bin_path):
+            return "agy"
+        return "agy"
+
+    src = snapshot_env() if env is None else env
+    raw_be = str(src.get("BOT_BACKEND") or "").strip().lower()
+    if raw_be in ("codebuddy", "workbuddy", "cb", "wb"):
+        return "codebuddy"
+    if raw_be in ("agy", "antigravity", "gemini"):
+        return "agy"
+
+    if bin_path:
+        if is_codebuddy_bin_path(bin_path):
+            return "codebuddy"
+        if is_agy_bin_path(bin_path):
+            return "agy"
+        # Non-codebuddy explicit test binary (e.g. python fake_acp.py) defaults to agy contract
+        return "agy"
+
+    if str(src.get("CODEBUDDY_BIN") or src.get("WORKBUDDY_BIN") or "").strip():
+        return "codebuddy"
+    raw_agy = str(src.get("AGY_BIN") or "").strip()
+    if raw_agy:
+        return "codebuddy" if is_codebuddy_bin_path(raw_agy) else "agy"
+
+    if raw_be == "auto":
+        if shutil.which("agy"):
+            return "agy"
+        for name in ("codebuddy", "cbc", "codebuddy-code"):
+            if shutil.which(name):
+                return "codebuddy"
+    return "agy"
+
+
+def is_codebuddy_backend(*, bin_path: str = "", env: Optional[Mapping[str, str]] = None) -> bool:
+    return resolve_backend(bin_path=bin_path, env=env) == "codebuddy"
+
+
+def default_memory_model(*, env: Optional[Mapping[str, str]] = None) -> str:
+    return "hy4flash-free" if is_codebuddy_backend(env=env) else "gemini-4-neon"
+
+
+def default_chat_model(*, env: Optional[Mapping[str, str]] = None) -> str:
+    return "hy4flash-free" if is_codebuddy_backend(env=env) else ""
 
 
 def resolve_agy_bin(*, env: Optional[Mapping[str, str]] = None) -> str:
     src = snapshot_env() if env is None else env
+    if resolve_backend(env=src) == "codebuddy":
+        return resolve_codebuddy_bin(env=src)
     raw = str(src.get("AGY_BIN") or "").strip()
     if raw:
         expanded = os.path.expanduser(raw)
@@ -330,6 +473,18 @@ def resolve_agy_bin(*, env: Optional[Mapping[str, str]] = None) -> str:
         return expanded
     found = shutil.which("agy")
     return found or "agy"
+
+
+def inject_codebuddy_env(dst: Dict[str, str], *, env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Pass through CodeBuddy/WorkBuddy auth & proxy vars to a CodeBuddy ACP child process."""
+    src = snapshot_env() if env is None else env
+    for key in _CODEBUDDY_PASSTHROUGH_ENV_KEYS:
+        val = src.get(key)
+        if val is None or not str(val).strip():
+            val = os.environ.get(key)
+        if val is not None and str(val).strip():
+            dst[key] = str(val).strip()
+    return dst
 
 
 def resolve_bot_agy_home(*, env: Optional[Mapping[str, str]] = None) -> str:

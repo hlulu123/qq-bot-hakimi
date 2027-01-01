@@ -136,6 +136,7 @@ class ACPSessionPool:
         self.chat_cwd = os.path.abspath(os.path.expanduser(chat_cwd))
         self.admin_cwd = os.path.abspath(os.path.expanduser(admin_cwd))
         self.agy_bin = str(agy_bin or "").strip() or _env.resolve_agy_bin()
+        self.backend = _env.resolve_backend(bin_path=self.agy_bin)
         self.chat_agent = str(chat_agent or "").strip()
 
         explicit_gdir = str(gemini_dir or "").strip()
@@ -167,7 +168,11 @@ class ACPSessionPool:
             self.admin_gemini_dir = _env.ensure_distinct_admin_gemini_dir(admin_cand, self.chat_gemini_dir)
             self.gemini_dir = self.chat_gemini_dir
 
-        self.max_sessions_per_proc = max(1, int(max_sessions_per_proc))
+        eff_max = max(1, int(max_sessions_per_proc))
+        if self.backend == "codebuddy":
+            # Empirically verified: CodeBuddy ACP binds one active session per stdio process.
+            eff_max = 1
+        self.max_sessions_per_proc = eff_max
         self.idle_evict_secs = max(60.0, float(idle_evict_secs))
         self.runtime_db_path = runtime_db_path
         self.on_admin_permission = on_admin_permission
@@ -243,7 +248,8 @@ class ACPSessionPool:
     async def _spawn_slot(self, *, privileged: bool, allow_local_tools: Optional[bool] = None) -> _PooledSlot:
         eff_local_caps = bool(allow_local_tools) if (privileged and allow_local_tools is not None) else privileged
         gdir = self.admin_gemini_dir if privileged else self.chat_gemini_dir
-        await asyncio.to_thread(_ensure_gemini_dir, gdir, scrub_mcp=(not privileged))
+        if self.backend != "codebuddy":
+            await asyncio.to_thread(_ensure_gemini_dir, gdir, scrub_mcp=(not privileged))
         slot_id = ""
         mcp_servers: List[Dict[str, Any]] = []
         if callable(self.slot_mcp_factory):
@@ -255,14 +261,15 @@ class ACPSessionPool:
             cwd=self.admin_cwd if privileged else self.chat_cwd,
             agy_bin=self.agy_bin,
             agent="" if privileged else self.chat_agent,
-            gemini_dir=gdir,
-            admin_gemini_dir=self.admin_gemini_dir,
+            gemini_dir="" if self.backend == "codebuddy" else gdir,
+            admin_gemini_dir="" if self.backend == "codebuddy" else self.admin_gemini_dir,
             privileged=privileged,
             allow_local_tools_caps=eff_local_caps,
             on_permission=self.on_admin_permission if privileged else None,
             on_privileged_taint=self.on_privileged_taint,
             slot_id=slot_id,
             default_mcp_servers=mcp_servers,
+            backend=self.backend,
         )
         try:
             await cli.start()
@@ -869,6 +876,7 @@ class WarmWorkerACPPool:
     ) -> None:
         self.worker_cwd = os.path.abspath(os.path.expanduser(worker_cwd))
         self.agy_bin = str(agy_bin or "").strip() or _env.resolve_agy_bin()
+        self.backend = _env.resolve_backend(bin_path=self.agy_bin)
         explicit_gdir = str(gemini_dir or "").strip()
         self.gemini_dir = (
             _env.sanitize_chat_gemini_dir(explicit_gdir)
@@ -877,7 +885,11 @@ class WarmWorkerACPPool:
         )
         self.pool_size = max(1, min(2, int(pool_size)))
         self.max_jobs_per_proc = max(5, int(max_jobs_per_proc))
-        self.max_rss_mb = max(150.0, float(max_rss_mb))
+        eff_max_rss = float(max_rss_mb)
+        if self.backend == "codebuddy" and eff_max_rss <= 450.0:
+            # Node.js CodeBuddy CLI baseline RSS is ~450-550MB; avoid thrashing warm pool every job.
+            eff_max_rss = 900.0
+        self.max_rss_mb = max(150.0, eff_max_rss)
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sem: Optional[asyncio.Semaphore] = None
@@ -917,14 +929,18 @@ class WarmWorkerACPPool:
                 if rss <= 0.0 or rss < self.max_rss_mb:
                     return cli
             await self._stop_client(cli)
-        await asyncio.to_thread(_ensure_gemini_dir, self.gemini_dir, scrub_mcp=True)
+        if self.backend != "codebuddy":
+            await asyncio.to_thread(_ensure_gemini_dir, self.gemini_dir, scrub_mcp=True)
         cli = _client.ACPClient(
             cwd=self.worker_cwd,
             agy_bin=self.agy_bin,
             agent=_sandbox.WORKER_AGENT_NAME,
-            gemini_dir=self.gemini_dir,
-            admin_gemini_dir=_env.resolve_admin_gemini_dir(),
+            gemini_dir="" if self.backend == "codebuddy" else self.gemini_dir,
+            admin_gemini_dir="" if self.backend == "codebuddy" else _env.resolve_admin_gemini_dir(),
             privileged=False,
+            backend=self.backend,
+            no_session_persistence=(self.backend == "codebuddy"),
+            allow_web_search_tools=False,
         )
         self._live_clients.add(cli)
         try:
@@ -997,7 +1013,13 @@ class WarmWorkerACPPool:
                                 closed_ok = False
                         await self._release_client(cli, healthy=healthy and closed_ok)
                         cleanup_gdir = cli.gemini_dir or self.gemini_dir
-                        if sid and cleanup_gdir and (closed_ok or not cli.is_alive) and sid in cli.owned_sids:
+                        if (
+                            self.backend != "codebuddy"
+                            and sid
+                            and cleanup_gdir
+                            and (closed_ok or not cli.is_alive)
+                            and sid in cli.owned_sids
+                        ):
                             cli.owned_sids.discard(sid)
                             await asyncio.to_thread(
                                 _sandbox.cleanup_session_artifacts, cleanup_gdir, sid, {sid}
